@@ -1,4 +1,6 @@
+import { useState } from 'react';
 import { Download, Send, X } from 'lucide-react';
+import { kinoApi } from '../api/client';
 import { useKino } from '../core/store';
 import { WorkbenchDialog } from './WorkbenchDialog';
 
@@ -6,17 +8,74 @@ export interface StitchFrameItem {
   stillUrl: string;
   zh: string;
   en: string;
+  highlightId?: string;
+  sec?: number;
 }
 
 interface DialogueStitchDialogProps {
   open: boolean;
   onClose: () => void;
   workTitle: string;
+  mediaId?: string;
   frames: StitchFrameItem[];
 }
 
-export function DialogueStitchDialog({ open, onClose, workTitle, frames }: DialogueStitchDialogProps) {
-  const { notify } = useKino();
+export function DialogueStitchDialog({ open, onClose, workTitle, mediaId, frames }: DialogueStitchDialogProps) {
+  const { notify, telemetry } = useKino();
+  const [busy, setBusy] = useState(false);
+
+  const buildPayload = () => {
+    const highlightIds = frames.map((f) => f.highlightId).filter((x): x is string => Boolean(x));
+    if (highlightIds.length >= 2) {
+      return { highlightIds, workTitle };
+    }
+    return {
+      mediaId,
+      workTitle,
+      lines: frames.map((f) => ({ sec: f.sec ?? 0, zh: f.zh, en: f.en })),
+    };
+  };
+
+  const handleDownload = async () => {
+    if (busy || frames.length < 2) return;
+    setBusy(true);
+    try {
+      const blob = await kinoApi.stitchDialogueDownload(buildPayload());
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${workTitle}_台词长图.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onClose();
+      notify(`已生成并下载《${workTitle}》高清台词长图 (${frames.length} 帧 PNG)`);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '生成台词长图失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCurio = async () => {
+    if (busy || frames.length < 2) return;
+    setBusy(true);
+    try {
+      const res = await kinoApi.stitchDialogueCurio(buildPayload());
+      if (res.pushed) {
+        onClose();
+        notify(res.message);
+      } else {
+        notify(res.message);
+        await handleDownload();
+      }
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '转存 Curio 失败');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <WorkbenchDialog open={open} onClose={onClose} wide>
@@ -25,7 +84,7 @@ export function DialogueStitchDialog({ open, onClose, workTitle, frames }: Dialo
           <div>
             <h3 style={{ fontSize: 15, fontWeight: 600 }}>电影台词拼接长图 · {workTitle}</h3>
             <p style={{ fontSize: 12, color: 'var(--k-text-3)', marginTop: 2 }}>
-              首张原画全幅 + 后续帧保留底部字幕条（自动 HDR → SDR 色调映射）
+              服务端按原画抽帧合成：首张全幅 + 后续帧保留底部字幕条（自动 HDR → SDR 色调映射）
             </p>
           </div>
           <button type="button" className="k-btn-icon" onClick={onClose} aria-label="关闭">
@@ -44,7 +103,9 @@ export function DialogueStitchDialog({ open, onClose, workTitle, frames }: Dialo
           {frames.map((frame, i) =>
             i === 0 ? (
               <div key={i} style={{ position: 'relative', aspectRatio: '16 / 9', overflow: 'hidden' }}>
-                <img src={frame.stillUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                {frame.stillUrl && (
+                  <img src={frame.stillUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                )}
                 <div className="hl-quote-overlay">
                   <div style={{ fontSize: 15, fontWeight: 500, color: '#fff9ec', textShadow: '0 2px 8px #000' }}>
                     {frame.zh}
@@ -62,17 +123,19 @@ export function DialogueStitchDialog({ open, onClose, workTitle, frames }: Dialo
                   borderTop: '1px solid rgba(255,255,255,0.08)',
                 }}
               >
-                <img
-                  src={frame.stillUrl}
-                  alt=""
-                  style={{
-                    width: '100%',
-                    height: '100%',
-                    objectFit: 'cover',
-                    objectPosition: 'center 85%',
-                    filter: 'brightness(0.45)',
-                  }}
-                />
+                {frame.stillUrl && (
+                  <img
+                    src={frame.stillUrl}
+                    alt=""
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      objectPosition: 'center 85%',
+                      filter: 'brightness(0.45)',
+                    }}
+                  />
+                )}
                 <div
                   style={{
                     position: 'absolute',
@@ -96,25 +159,13 @@ export function DialogueStitchDialog({ open, onClose, workTitle, frames }: Dialo
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 10, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="k-btn-glass motion-press"
-            onClick={() => {
-              onClose();
-              notify('已通过 nas 回环 (127.0.0.1:18088) 转存台词长图至 Curio');
-            }}
-          >
-            <Send size={13} /> 转存至 Curio
-          </button>
-          <button
-            type="button"
-            className="k-btn-ivory motion-press"
-            onClick={() => {
-              onClose();
-              notify(`已生成并下载《${workTitle}》高清台词长图 (${frames.length} 帧 PNG)`);
-            }}
-          >
-            <Download size={14} /> 下载高清长图
+          {telemetry?.curioEnabled && (
+            <button type="button" className="k-btn-glass motion-press" disabled={busy} onClick={handleCurio}>
+              <Send size={13} /> 转存至 Curio
+            </button>
+          )}
+          <button type="button" className="k-btn-ivory motion-press" disabled={busy} onClick={handleDownload}>
+            <Download size={14} /> {busy ? '正在原画合成 PNG…' : '下载高清长图'}
           </button>
         </div>
       </div>

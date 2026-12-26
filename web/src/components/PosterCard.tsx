@@ -28,7 +28,8 @@ export function PosterCard({
   subtitleOverride,
 }: PosterCardProps) {
   const director = work.credits.find((c) => c.role === '导演') ?? work.credits[0];
-  const specLabel = work.hasMedia ? (work.media?.resolution ?? '1080p') : '仅档案';
+  const specLabel = work.hasMedia ? (work.media?.resolution ?? '已入库') : '仅档案';
+  const coverSrc = work.posterUrl || work.backdropUrl;
 
   return (
     <article className="poster-card-root">
@@ -40,15 +41,16 @@ export function PosterCard({
           background: `linear-gradient(155deg, ${work.posterTone[0]}, ${work.posterTone[1]} 58%, ${work.posterTone[2]})`,
         }}
       >
-        <img
-          src={work.backdropUrl}
-          alt={work.title}
-          className="poster-img"
-          loading="lazy"
-        />
+        {coverSrc && (
+          <img
+            src={coverSrc}
+            alt={work.title}
+            className="poster-img"
+            loading="lazy"
+          />
+        )}
         <div className="poster-scrim" />
 
-        {/* Subtle editorial top badges */}
         <div className="poster-top-bar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
             {orderNumber != null && (
@@ -66,9 +68,8 @@ export function PosterCard({
           )}
         </div>
 
-        {/* Criterion-style quiet editorial title imprint */}
         <div className="poster-art-footer">
-          <div className="poster-en-title k-serif k-truncate">{work.originalTitle}</div>
+          <div className="poster-en-title k-serif k-truncate">{work.originalTitle || work.title}</div>
         </div>
       </div>
 
@@ -110,7 +111,7 @@ export function PosterCard({
         </div>
 
         <div className="poster-sub k-nums k-truncate">
-          <span>{work.year}</span>
+          <span>{work.year || '—'}</span>
           <span>·</span>
           {subtitleOverride ? (
             <span>{subtitleOverride}</span>

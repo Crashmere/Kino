@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Calendar,
-  Film,
   FolderKanban,
   HardDrive,
   Home,
@@ -36,6 +35,14 @@ const DESKTOP_NAV: { id: PageKind; label: string }[] = [
   { id: 'ops', label: '导入与存储' },
 ];
 
+function formatFreeSpace(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '—';
+  const tb = bytes / (1024 ** 4);
+  if (tb >= 1) return `${tb.toFixed(2)} TB`;
+  const gb = bytes / (1024 ** 3);
+  return `${gb.toFixed(0)} GB`;
+}
+
 export function App() {
   const {
     route,
@@ -44,6 +51,7 @@ export function App() {
     setCommandOpen,
     works,
     trash,
+    telemetry,
   } = useKino();
 
   const [scrolled, setScrolled] = useState(false);
@@ -77,12 +85,12 @@ export function App() {
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
-  const mediaCount = works.filter((w) => w.hasMedia).length;
-  const archiveCount = works.length - mediaCount;
+  const mediaCount = telemetry?.mediaWorkCount ?? works.filter((w) => w.hasMedia).length;
+  const archiveCount = telemetry?.archiveWorkCount ?? (works.length - mediaCount);
+  const freeLabel = formatFreeSpace(telemetry?.dirs.diskFreeBytes);
 
   return (
     <div className="kino-shell">
-      {/* Concept B: Floating Centered Pill Topbar (Hidden in Player) */}
       {!isPlayer && (
         <header className={`kino-topbar ${scrolled || !hasImmersiveHero ? 'is-scrolled' : ''}`}>
           <button
@@ -128,13 +136,12 @@ export function App() {
               aria-label="nas 运行遥测"
             >
               <span className="kino-status-dot" />
-              <span className="kino-nas-text k-nums">nas · 1.21 TB</span>
+              <span className="kino-nas-text k-nums">nas · {freeLabel}</span>
             </button>
           </div>
         </header>
       )}
 
-      {/* Main Content Stage */}
       <main className={`kino-main ${!isPlayer && !hasImmersiveHero ? 'has-topbar-pad' : ''}`}>
         {route.page === 'home' && <HomeView />}
         {route.page === 'library' && <LibraryView />}
@@ -142,13 +149,19 @@ export function App() {
         {route.page === 'collection' && <CollectionsView key={route.id ?? 'col'} activeCollectionId={route.id} />}
         {route.page === 'person' && <PersonHubView key={route.id ?? 'person'} personId={route.id} />}
         {route.page === 'detail' && <WorkDetailView key={route.id ?? 'detail'} workId={route.id} />}
-        {route.page === 'player' && <PlayerView key={route.id ?? 'player'} workId={route.id} startSec={route.startSec} />}
+        {route.page === 'player' && (
+          <PlayerView
+            key={`${route.id ?? 'player'}-${route.episodeId ?? ''}`}
+            workId={route.id}
+            episodeId={route.episodeId}
+            startSec={route.startSec}
+          />
+        )}
         {route.page === 'diary' && <DiaryView />}
         {route.page === 'highlights' && <HighlightsView />}
         {route.page === 'ops' && <OperationsView />}
       </main>
 
-      {/* Mobile Native 4-Tab Bottom Navigation Bar */}
       {!isPlayer && (
         <nav className="kino-mobile-tabbar" aria-label="移动端主导航">
           <button
@@ -187,7 +200,6 @@ export function App() {
         </nav>
       )}
 
-      {/* L2 Anchored Popover: nas Live Telemetry */}
       <AnchoredPopover
         open={nasPopoverOpen}
         onClose={() => setNasPopoverOpen(false)}
@@ -202,7 +214,7 @@ export function App() {
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span style={{ color: 'var(--k-text-3)' }}>当前访问入口</span>
-            <span className="k-mono" style={{ color: 'var(--k-success)' }}>nas LAN · 443</span>
+            <span className="k-mono" style={{ color: 'var(--k-success)' }}>{telemetry?.gateway ?? 'nas LAN'}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span style={{ color: 'var(--k-text-3)' }}>馆藏构成</span>
@@ -210,11 +222,13 @@ export function App() {
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span style={{ color: 'var(--k-text-3)' }}>RTX 3070 槽位</span>
-            <span className="k-mono">实时 0/2 · 后台 1/1</span>
+            <span className="k-mono">
+              实时 {telemetry?.liveGpuSlotsUsed ?? 0}/{telemetry?.liveGpuSlotsMax ?? 2} · 后台 {telemetry?.bgGpuSlotsUsed ?? 0}/{telemetry?.bgGpuSlotsMax ?? 1}
+            </span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span style={{ color: 'var(--k-text-3)' }}>回收站待清理</span>
-            <span className="k-nums" style={{ color: 'var(--k-gold)' }}>{trash.length} 项</span>
+            <span className="k-nums" style={{ color: 'var(--k-gold)' }}>{telemetry?.trashCount ?? trash.length} 项</span>
           </div>
           <button
             type="button"
@@ -230,7 +244,6 @@ export function App() {
         </div>
       </AnchoredPopover>
 
-      {/* Mobile "更多" Native Bottom Sheet */}
       <AnchoredPopover
         open={mobileMoreOpen}
         onClose={() => setMobileMoreOpen(false)}
@@ -274,26 +287,12 @@ export function App() {
               <HardDrive size={16} color="var(--k-success)" /> 直接导入、存储与回收站
             </span>
           </button>
-          <button
-            type="button"
-            className="k-menu-item"
-            onClick={() => {
-              setMobileMoreOpen(false);
-              navigate({ page: 'person', id: 'p_dv' });
-            }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-              <Film size={16} color="var(--k-text-2)" /> 影人聚合页示例（维伦纽瓦）
-            </span>
-          </button>
         </div>
       </AnchoredPopover>
 
-      {/* L4 Global Workbenches */}
       <CommandPalette />
       <RollWorkbench />
 
-      {/* Persistent Floating Toast with Inline Undo */}
       <MotionPresence present={Boolean(toast)} variant="dock" exitMs={150} className="k-toast-wrap">
         {toast && (
           <div className="k-toast" role="status">

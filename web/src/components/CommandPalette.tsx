@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Film, MessageSquareQuote, Search, User } from 'lucide-react';
+import { kinoApi } from '../api/client';
 import { useKino } from '../core/store';
+import type { SearchResult } from '../types';
 import { WorkbenchDialog } from './WorkbenchDialog';
 
 function fmtTime(sec: number): string {
@@ -14,62 +16,52 @@ export function CommandPalette() {
   const { commandOpen, setCommandOpen, works, persons, highlights, navigate } = useKino();
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
+  const [remoteResult, setRemoteResult] = useState<SearchResult | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!commandOpen) {
       setQuery('');
       setActiveIdx(0);
+      setRemoteResult(null);
       return;
     }
     const id = window.setTimeout(() => inputRef.current?.focus(), 30);
     return () => window.clearTimeout(id);
   }, [commandOpen]);
 
-  const q = query.trim().toLowerCase();
+  // Debounced live SQLite FTS5 trigram (+ <3 rune LIKE fallback) search
+  useEffect(() => {
+    if (!commandOpen) return;
+    const q = query.trim();
+    if (!q) {
+      setRemoteResult(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      kinoApi
+        .search(q, ctrl.signal)
+        .then((res) => setRemoteResult(res))
+        .catch(() => {});
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [commandOpen, query]);
 
   const hitWorks = useMemo(
-    () =>
-      works
-        .filter(
-          (w) =>
-            !q ||
-            w.title.toLowerCase().includes(q) ||
-            w.originalTitle.toLowerCase().includes(q) ||
-            w.sortTitle.includes(q) ||
-            w.tags.some((t) => t.toLowerCase().includes(q)),
-        )
-        .slice(0, 5),
-    [works, q],
+    () => (remoteResult ? remoteResult.works.slice(0, 6) : works.slice(0, 5)),
+    [remoteResult, works],
   );
-
   const hitPersons = useMemo(
-    () =>
-      persons
-        .filter(
-          (p) =>
-            !q ||
-            p.name.toLowerCase().includes(q) ||
-            p.originalName.toLowerCase().includes(q) ||
-            p.aliases.some((a) => a.toLowerCase().includes(q)),
-        )
-        .slice(0, 3),
-    [persons, q],
+    () => (remoteResult ? remoteResult.persons.slice(0, 4) : persons.slice(0, 3)),
+    [remoteResult, persons],
   );
-
   const hitHighlights = useMemo(
-    () =>
-      highlights
-        .filter(
-          (h) =>
-            !q ||
-            h.quoteZh.toLowerCase().includes(q) ||
-            h.quoteEn.toLowerCase().includes(q) ||
-            h.note.toLowerCase().includes(q) ||
-            h.workTitle.toLowerCase().includes(q),
-        )
-        .slice(0, 4),
-    [highlights, q],
+    () => (remoteResult ? remoteResult.highlights.slice(0, 4) : highlights.slice(0, 3)),
+    [remoteResult, highlights],
   );
 
   const flatActions = useMemo(() => {
@@ -89,7 +81,7 @@ export function CommandPalette() {
     hitHighlights.forEach((h) =>
       actions.push(() => {
         setCommandOpen(false);
-        navigate({ page: 'player', id: h.workId, startSec: h.timestampSec });
+        navigate({ page: 'player', id: h.workId, episodeId: h.episodeId, startSec: h.timestampSec });
       }),
     );
     return actions;
@@ -97,7 +89,7 @@ export function CommandPalette() {
 
   useEffect(() => {
     setActiveIdx(0);
-  }, [q]);
+  }, [query]);
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (flatActions.length === 0) return;
@@ -149,6 +141,7 @@ export function CommandPalette() {
               </div>
               {hitWorks.map((w) => {
                 const idx = rowCursor++;
+                const cover = w.posterUrl || w.backdropUrl;
                 return (
                   <button
                     key={w.id}
@@ -158,17 +151,24 @@ export function CommandPalette() {
                     onClick={() => flatActions[idx]?.()}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0 }}>
-                      <img
-                        src={w.backdropUrl}
-                        alt=""
-                        style={{ width: 32, height: 44, objectFit: 'cover', borderRadius: 5, flexShrink: 0 }}
-                      />
+                      <div
+                        style={{
+                          width: 32,
+                          height: 44,
+                          borderRadius: 5,
+                          overflow: 'hidden',
+                          flexShrink: 0,
+                          background: `linear-gradient(145deg, ${w.posterTone[0]}, ${w.posterTone[1]})`,
+                        }}
+                      >
+                        {cover && <img src={cover} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
+                      </div>
                       <div style={{ minWidth: 0 }}>
                         <div className="k-truncate" style={{ fontWeight: 600 }}>
-                          {w.title} <span style={{ fontWeight: 400, color: 'var(--k-text-3)', marginLeft: 4 }}>{w.year}</span>
+                          {w.title} <span style={{ fontWeight: 400, color: 'var(--k-text-3)', marginLeft: 4 }}>{w.year || ''}</span>
                         </div>
                         <div className="k-truncate" style={{ fontSize: 12, color: 'var(--k-text-2)' }}>
-                          {w.originalTitle} · {w.hasMedia ? w.media?.resolution : '仅档案'}
+                          {w.originalTitle || w.region} · {w.hasMedia ? w.media?.resolution : '仅档案'}
                         </div>
                       </div>
                     </div>
@@ -224,7 +224,7 @@ export function CommandPalette() {
                     onClick={() => flatActions[idx]?.()}
                   >
                     <div style={{ minWidth: 0 }}>
-                      <div className="k-truncate" style={{ color: 'var(--k-ivory)' }}>“{h.quoteZh}”</div>
+                      <div className="k-truncate" style={{ color: 'var(--k-ivory)' }}>“{h.quoteZh || h.note}”</div>
                       <div style={{ fontSize: 12, color: 'var(--k-text-3)' }}>{h.workTitle}</div>
                     </div>
                     <span className="k-mono" style={{ fontSize: 12, color: 'var(--k-accent)', flexShrink: 0 }}>
@@ -238,7 +238,7 @@ export function CommandPalette() {
 
           {hitWorks.length === 0 && hitPersons.length === 0 && hitHighlights.length === 0 && (
             <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--k-text-3)', fontSize: 13 }}>
-              没有找到与 “{query}” 匹配的作品、影人或高光台词
+              {query.trim() ? `没有找到与 “${query}” 匹配的作品、影人或高光台词` : '暂无片库内容，请先前往导入中心建档或导片'}
             </div>
           )}
         </div>

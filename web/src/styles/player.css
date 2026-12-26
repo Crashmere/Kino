@@ -33,16 +33,17 @@
 .player-frame-img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   transition: transform 280ms var(--k-ease), filter 220ms ease;
 }
 
 .player-frame-img[data-fit="cover"] {
-  transform: scale(1.12);
+  object-fit: cover;
 }
 
 .player-frame-img[data-fit="crop219"] {
-  transform: scale(1.28);
+  object-fit: cover;
+  transform: scale(1.26);
 }
 
 .player-vignette {
@@ -270,7 +271,6 @@
   color: var(--k-accent-text);
 }
 
-/* Tactile Subtitle Lines & Highlight Rows inside Side Drawer */
 .player-line-row {
   padding: 9px 10px;
   border-radius: 10px;
@@ -322,7 +322,6 @@
   background: rgba(255, 255, 255, 0.08);
 }
 
-/* Nerd Stats Translucent HUD */
 .nerd-stats-hud {
   position: absolute;
   top: 76px;
@@ -337,7 +336,6 @@
   font-size: 12px;
 }
 
-/* Desktop Right Unified 「台词与高光」 Side Drawer (L3) */
 .player-drawer {
   width: 0;
   opacity: 0;
@@ -361,7 +359,6 @@
   flex-direction: column;
 }
 
-/* Range Input */
 input[type="range"].k-slider {
   -webkit-appearance: none;
   appearance: none;
@@ -380,7 +377,6 @@ input[type="range"].k-slider::-webkit-slider-thumb {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
 }
 
-/* Mobile Portrait Player Layout */
 .player-mobile-under {
   display: none;
 }

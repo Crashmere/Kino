@@ -8,26 +8,17 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import {
-  INITIAL_COLLECTIONS,
-  INITIAL_EXPORTS,
-  INITIAL_HIGHLIGHTS,
-  INITIAL_LOCAL_MOUNTS,
-  INITIAL_LOGS,
-  INITIAL_PERSONS,
-  INITIAL_TOKENS,
-  INITIAL_TRASH,
-  INITIAL_WORKS,
-  MERGED_DUPLICATE_WORKS,
-} from '../data/mockData';
+import { kinoApi } from '../api/client';
 import type {
+  BackgroundJob,
   Collection,
   ExportTask,
   ExternalToken,
+  FontItem,
   Highlight,
-  LocalMountItem,
   Person,
   RouteState,
+  SystemTelemetry,
   TrashItem,
   WatchLog,
   WatchStatus,
@@ -45,46 +36,52 @@ interface KinoStoreValue {
   route: RouteState;
   navigate: (next: RouteState) => void;
   goBack: () => void;
+  loading: boolean;
   works: Work[];
   persons: Person[];
   collections: Collection[];
   logs: WatchLog[];
   highlights: Highlight[];
-  localMounts: LocalMountItem[];
   exports: ExportTask[];
   tokens: ExternalToken[];
   trash: TrashItem[];
+  fonts: FontItem[];
+  jobs: BackgroundJob[];
+  telemetry: SystemTelemetry | null;
   toast: ToastMessage | null;
   notify: (text: string, undo?: { label: string; action: () => void }) => void;
   dismissToast: () => void;
+  refreshAll: () => Promise<void>;
+  refreshWork: (workId: string) => Promise<Work | null>;
+  refreshOps: () => Promise<void>;
   // Work & Episode Mutations
-  setWorkStatus: (workId: string, status: WatchStatus) => void;
-  setWorkRating: (workId: string, rating: number) => void;
-  updateWorkMetadata: (workId: string, patch: Partial<Pick<Work, 'title' | 'originalTitle' | 'sortTitle' | 'year' | 'synopsis' | 'tags'>>) => void;
-  setSeasonRating: (workId: string, seasonNum: number, rating: number) => void;
-  removeFromContinue: (workId: string) => void;
-  releaseWorkMedia: (workIds: string[]) => void;
-  toggleEpisodeWatched: (workId: string, seasonNum: number, epId: string) => void;
-  markEpisodesUpTo: (workId: string, seasonNum: number, epNum: number) => void;
-  markSeasonWatched: (workId: string, seasonNum: number) => void;
-  setEpisodeRating: (workId: string, seasonNum: number, epId: string, rating: number) => void;
-  updatePlaybackProgress: (workId: string, sec: number) => void;
+  createWork: (payload: Record<string, unknown>) => Promise<Work | null>;
+  setWorkStatus: (workId: string, status: WatchStatus) => Promise<void>;
+  setWorkRating: (workId: string, rating: number) => Promise<void>;
+  updateWorkMetadata: (workId: string, patch: Record<string, unknown>) => Promise<void>;
+  setSeasonRating: (workId: string, seasonId: string, seasonNum: number, rating: number) => Promise<void>;
+  removeFromContinue: (workId: string) => Promise<void>;
+  releaseWorkMedia: (workIds: string[]) => Promise<void>;
+  toggleEpisodeWatched: (workId: string, epId: string, nextWatched: boolean) => Promise<void>;
+  markEpisodesUpTo: (workId: string, seasonId: string, epNum: number) => Promise<void>;
+  markSeasonWatched: (workId: string, seasonId: string, seasonNum: number) => Promise<void>;
+  setEpisodeRating: (workId: string, epId: string, rating: number) => Promise<void>;
+  batchAddTag: (workIds: string[], tag: string) => Promise<void>;
+  batchAddToCollection: (workIds: string[], colId: string) => Promise<void>;
+  batchRetryPrep: (workIds: string[]) => Promise<void>;
   // Collections & Persons
-  createCollection: (name: string, kind: 'ordered' | 'curated', description: string) => void;
-  reorderCollectionItem: (colId: string, workId: string, dir: -1 | 1) => void;
-  batchAddTag: (workIds: string[], tag: string) => void;
-  batchAddToCollection: (workIds: string[], colId: string) => void;
-  mergeDuplicatePerson: (personId: string) => void;
+  createCollection: (name: string, kind: 'ordered' | 'curated', description: string) => Promise<void>;
+  reorderCollectionItem: (colId: string, workId: string, dir: -1 | 1) => Promise<void>;
+  mergeDuplicatePerson: (targetPersonId: string, sourcePersonId: string) => Promise<void>;
   // Diary & Highlights
-  addWatchLog: (entry: Omit<WatchLog, 'id'>, createArchiveWork?: { title: string; year: number }) => void;
-  addHighlight: (hl: Omit<Highlight, 'id' | 'createdAt'>) => void;
-  updateHighlightNote: (id: string, note: string, starred?: boolean) => void;
-  // Direct Import (Local / External Drive + Remote), Exports, Tokens, Trash
-  importLocalMount: (mountId: string) => void;
-  submitExportTask: (workId: string, profile: string, sizeGB: number) => void;
-  revokeAllTokens: () => void;
-  restoreTrashItem: (trashId: string) => void;
-  emptyTrash: () => void;
+  addWatchLog: (entry: Record<string, unknown>) => Promise<void>;
+  updateHighlightNote: (id: string, note: string, starred?: boolean, burnSubtitle?: boolean) => Promise<void>;
+  // Exports, Tokens, Trash
+  submitExportTask: (workId: string, profile: string, subMode?: string, subtitleId?: string, episodeId?: string) => Promise<void>;
+  deleteExportTask: (exportId: string) => Promise<void>;
+  revokeAllTokens: () => Promise<void>;
+  restoreTrashItem: (trashId: string) => Promise<void>;
+  emptyTrash: () => Promise<void>;
   // Command Palette & Global Roll Modal
   commandOpen: boolean;
   setCommandOpen: (open: boolean) => void;
@@ -99,17 +96,31 @@ function parseHashRoute(): RouteState {
   if (typeof window === 'undefined') return { page: 'home' };
   const raw = window.location.hash.replace(/^#\/?/, '').trim();
   if (!raw) return { page: 'home' };
-  const [seg, id] = raw.split('/');
+  const [pathPart, queryPart] = raw.split('?');
+  const [seg, id] = pathPart.split('/');
   const valid = new Set(['home', 'library', 'collections', 'collection', 'person', 'detail', 'player', 'diary', 'highlights', 'ops']);
-  if (valid.has(seg)) {
-    return { page: seg as RouteState['page'], id: id ? decodeURIComponent(id) : undefined };
-  }
-  return { page: 'home' };
+  if (!valid.has(seg)) return { page: 'home' };
+  const sp = new URLSearchParams(queryPart ?? '');
+  const ep = sp.get('ep') || undefined;
+  const tRaw = sp.get('t');
+  const startSec = tRaw != null && Number.isFinite(Number(tRaw)) ? Number(tRaw) : undefined;
+  return {
+    page: seg as RouteState['page'],
+    id: id ? decodeURIComponent(id) : undefined,
+    episodeId: ep,
+    startSec,
+  };
 }
 
 function serializeHashRoute(r: RouteState): string {
   if (r.page === 'home') return '#/';
-  return r.id ? `#/${r.page}/${encodeURIComponent(r.id)}` : `#/${r.page}`;
+  let out = r.id ? `#/${r.page}/${encodeURIComponent(r.id)}` : `#/${r.page}`;
+  const sp = new URLSearchParams();
+  if (r.episodeId) sp.set('ep', r.episodeId);
+  if (r.startSec != null && r.startSec > 0) sp.set('t', String(Math.floor(r.startSec)));
+  const qs = sp.toString();
+  if (qs) out += `?${qs}`;
+  return out;
 }
 
 export function KinoStoreProvider({ children }: { children: ReactNode }) {
@@ -117,23 +128,23 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
   const historyRef = useRef<RouteState[]>([]);
 
   useEffect(() => {
-    const onHash = () => {
-      const next = parseHashRoute();
-      setRoute((prev) => (prev.page === next.page && prev.id === next.id ? prev : next));
-    };
+    const onHash = () => setRoute(parseHashRoute());
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  const [works, setWorks] = useState<Work[]>(INITIAL_WORKS);
-  const [persons, setPersons] = useState<Person[]>(INITIAL_PERSONS);
-  const [collections, setCollections] = useState<Collection[]>(INITIAL_COLLECTIONS);
-  const [logs, setLogs] = useState<WatchLog[]>(INITIAL_LOGS);
-  const [highlights, setHighlights] = useState<Highlight[]>(INITIAL_HIGHLIGHTS);
-  const [localMounts, setLocalMounts] = useState<LocalMountItem[]>(INITIAL_LOCAL_MOUNTS);
-  const [exports, setExports] = useState<ExportTask[]>(INITIAL_EXPORTS);
-  const [tokens, setTokens] = useState<ExternalToken[]>(INITIAL_TOKENS);
-  const [trash, setTrash] = useState<TrashItem[]>(INITIAL_TRASH);
+  const [loading, setLoading] = useState(true);
+  const [works, setWorks] = useState<Work[]>([]);
+  const [persons, setPersons] = useState<Person[]>([]);
+  const [collections, setCollections] = useState<Collection[]>([]);
+  const [logs, setLogs] = useState<WatchLog[]>([]);
+  const [highlights, setHighlights] = useState<Highlight[]>([]);
+  const [exports, setExports] = useState<ExportTask[]>([]);
+  const [tokens, setTokens] = useState<ExternalToken[]>([]);
+  const [trash, setTrash] = useState<TrashItem[]>([]);
+  const [fonts, setFonts] = useState<FontItem[]>([]);
+  const [jobs, setJobs] = useState<BackgroundJob[]>([]);
+  const [telemetry, setTelemetry] = useState<SystemTelemetry | null>(null);
 
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -149,9 +160,69 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
 
   const dismissToast = useCallback(() => setToast(null), []);
 
+  const refreshOps = useCallback(async () => {
+    try {
+      const [expRes, tokRes, trRes, fntRes, jobRes, telRes] = await Promise.all([
+        kinoApi.listExports(),
+        kinoApi.listExternalTokens(),
+        kinoApi.listTrash(),
+        kinoApi.listFonts(),
+        kinoApi.listJobs(),
+        kinoApi.getTelemetry(),
+      ]);
+      setExports(expRes.exports ?? []);
+      setTokens(tokRes.tokens ?? []);
+      setTrash(trRes.items ?? []);
+      setFonts(fntRes.fonts ?? []);
+      setJobs(jobRes.jobs ?? []);
+      setTelemetry(telRes);
+    } catch {
+      // Keep existing rendered state on transient errors
+    }
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [wRes, pRes, cRes, lRes, hRes] = await Promise.all([
+        kinoApi.listWorks({ sort: 'recent' }),
+        kinoApi.listPersons(),
+        kinoApi.listCollections(),
+        kinoApi.listLogs(),
+        kinoApi.listHighlights(),
+      ]);
+      setWorks(wRes.works ?? []);
+      setPersons(pRes.persons ?? []);
+      setCollections(cRes.collections ?? []);
+      setLogs(lRes.logs ?? []);
+      setHighlights(hRes.highlights ?? []);
+      await refreshOps();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '加载片库数据失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [notify, refreshOps]);
+
+  const refreshWork = useCallback(async (workId: string): Promise<Work | null> => {
+    try {
+      const res = await kinoApi.getWorkDetail(workId);
+      setWorks((prev) => {
+        const exists = prev.some((w) => w.id === workId);
+        return exists ? prev.map((w) => (w.id === workId ? res.work : w)) : [res.work, ...prev];
+      });
+      return res.work;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
   const navigate = useCallback((next: RouteState) => {
     setRoute((prev) => {
-      if (prev.page !== next.page || prev.id !== next.id) {
+      if (prev.page !== next.page || prev.id !== next.id || prev.episodeId !== next.episodeId) {
         historyRef.current = [...historyRef.current.slice(-15), prev];
       }
       return next;
@@ -170,433 +241,359 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
     window.history.replaceState(null, '', serializeHashRoute(target));
   }, []);
 
-  const setWorkStatus = useCallback(
-    (workId: string, status: WatchStatus) => {
-      setWorks((prev) => prev.map((w) => (w.id === workId ? { ...w, status } : w)));
-      const labels: Record<WatchStatus, string> = { want: '想看', watching: '在看', watched: '已看', dropped: '搁置' };
-      notify(`观影状态已更新为「${labels[status]}」`);
+  const createWork = useCallback(
+    async (payload: Record<string, unknown>) => {
+      try {
+        const created = await kinoApi.createWork(payload);
+        setWorks((prev) => [created, ...prev]);
+        void refreshOps();
+        notify(`已建档：《${created.title}》`);
+        return created;
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '创建作品失败');
+        return null;
+      }
     },
-    [notify],
+    [notify, refreshOps],
+  );
+
+  const setWorkStatus = useCallback(
+    async (workId: string, status: WatchStatus) => {
+      const labels: Record<WatchStatus, string> = { want: '想看', watching: '在看', watched: '已看', dropped: '搁置' };
+      setWorks((prev) => prev.map((w) => (w.id === workId ? { ...w, status } : w)));
+      try {
+        const updated = await kinoApi.patchWork(workId, { status });
+        setWorks((prev) => prev.map((w) => (w.id === workId ? updated : w)));
+        notify(`观影状态已更新为「${labels[status]}」`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '更新状态失败');
+        void refreshAll();
+      }
+    },
+    [notify, refreshAll],
   );
 
   const setWorkRating = useCallback(
-    (workId: string, rating: number) => {
+    async (workId: string, rating: number) => {
       setWorks((prev) => prev.map((w) => (w.id === workId ? { ...w, rating } : w)));
-      notify(`已保存个人评分：★ ${rating.toFixed(1)}`);
+      try {
+        const updated = await kinoApi.patchWork(workId, { rating });
+        setWorks((prev) => prev.map((w) => (w.id === workId ? updated : w)));
+        notify(`已保存个人评分：★ ${rating.toFixed(1)}`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '保存评分失败');
+      }
     },
     [notify],
   );
 
   const updateWorkMetadata = useCallback(
-    (
-      workId: string,
-      patch: Partial<Pick<Work, 'title' | 'originalTitle' | 'sortTitle' | 'year' | 'synopsis' | 'tags'>>,
-    ) => {
-      setWorks((prev) => prev.map((w) => (w.id === workId ? { ...w, ...patch } : w)));
-      notify('作品元数据已就地保存');
+    async (workId: string, patch: Record<string, unknown>) => {
+      try {
+        const updated = await kinoApi.patchWork(workId, patch);
+        setWorks((prev) => prev.map((w) => (w.id === workId ? updated : w)));
+        notify('作品元数据已就地保存');
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '保存元数据失败');
+      }
     },
     [notify],
   );
 
   const setSeasonRating = useCallback(
-    (workId: string, seasonNum: number, rating: number) => {
-      setWorks((prev) =>
-        prev.map((w) =>
-          w.id !== workId || !w.seasons
-            ? w
-            : {
-                ...w,
-                seasons: w.seasons.map((s) => (s.seasonNumber === seasonNum ? { ...s, rating } : s)),
-              },
-        ),
-      );
-      notify(`第 ${seasonNum === 0 ? '0 (特别篇)' : seasonNum} 季评分已保存：★ ${rating.toFixed(1)}`);
+    async (workId: string, seasonId: string, seasonNum: number, rating: number) => {
+      try {
+        const updated = await kinoApi.patchSeason(seasonId, { rating });
+        setWorks((prev) => prev.map((w) => (w.id === workId ? updated : w)));
+        notify(`第 ${seasonNum === 0 ? '0 (特别篇)' : seasonNum} 季评分已保存：★ ${rating.toFixed(1)}`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '保存单季评分失败');
+      }
     },
     [notify],
   );
 
   const removeFromContinue = useCallback(
-    (workId: string) => {
+    async (workId: string) => {
       const target = works.find((w) => w.id === workId);
       setWorks((prev) => prev.map((w) => (w.id === workId ? { ...w, hiddenFromContinue: true } : w)));
-      notify(`已将《${target?.title ?? ''}》移出继续观看（保留观看历史）`, {
-        label: '撤销',
-        action: () => {
-          setWorks((prev) => prev.map((w) => (w.id === workId ? { ...w, hiddenFromContinue: false } : w)));
-          dismissToast();
-        },
-      });
+      try {
+        await kinoApi.patchWork(workId, { hiddenFromContinue: true });
+        notify(`已将《${target?.title ?? ''}》移出继续观看（保留观看历史）`, {
+          label: '撤销',
+          action: () => {
+            setWorks((prev) => prev.map((w) => (w.id === workId ? { ...w, hiddenFromContinue: false } : w)));
+            void kinoApi.patchWork(workId, { hiddenFromContinue: false });
+            dismissToast();
+          },
+        });
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '操作失败');
+      }
     },
     [works, notify, dismissToast],
   );
 
   const releaseWorkMedia = useCallback(
-    (workIds: string[]) => {
-      let totalFreed = 0;
-      const newTrash: TrashItem[] = [];
-      setWorks((prev) =>
-        prev.map((w) => {
-          if (!workIds.includes(w.id) || !w.hasMedia || !w.media) return w;
-          totalFreed += w.media.fileSizeGB;
-          newTrash.push({
-            id: `tr_${Date.now()}_${w.id}`,
-            title: `${w.title} · ${w.media.resolution} 原件（已转为仅档案）`,
-            originNote: `原归属《${w.title}》· 评分、多刷日志、原画高光与外挂字幕全部保留`,
-            sizeGB: w.media.fileSizeGB,
-            daysLeft: 14,
-            workId: w.id,
-          });
-          return { ...w, hasMedia: false, media: undefined, activeProgressSec: 0 };
-        }),
-      );
-      if (newTrash.length > 0) {
-        setTrash((prev) => [...newTrash, ...prev]);
-        notify(`已释放 ${totalFreed.toFixed(1)} GB 原件至回收站，条目无缝转为「仅档案」`);
+    async (workIds: string[]) => {
+      try {
+        const res = await kinoApi.batchWorks(workIds, 'release_media');
+        await refreshAll();
+        notify(`已释放 ${(res.freedGB ?? 0).toFixed(1)} GB 原件至回收站，条目转为「仅档案」`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '释放片源失败');
+      }
+    },
+    [notify, refreshAll],
+  );
+
+  const toggleEpisodeWatched = useCallback(
+    async (workId: string, epId: string, nextWatched: boolean) => {
+      try {
+        const updated = await kinoApi.patchEpisode(epId, { watched: nextWatched });
+        setWorks((prev) => prev.map((w) => (w.id === workId ? updated : w)));
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '更新单集状态失败');
       }
     },
     [notify],
   );
 
-  const toggleEpisodeWatched = useCallback((workId: string, seasonNum: number, epId: string) => {
-    setWorks((prev) =>
-      prev.map((w) => {
-        if (w.id !== workId || !w.seasons) return w;
-        return {
-          ...w,
-          seasons: w.seasons.map((s) =>
-            s.seasonNumber !== seasonNum
-              ? s
-              : {
-                  ...s,
-                  episodes: s.episodes.map((ep) =>
-                    ep.id === epId
-                      ? { ...ep, watched: !ep.watched, watchCount: !ep.watched ? Math.max(1, ep.watchCount) : ep.watchCount }
-                      : ep,
-                  ),
-                },
-          ),
-        };
-      }),
-    );
-  }, []);
-
   const markEpisodesUpTo = useCallback(
-    (workId: string, seasonNum: number, epNum: number) => {
-      setWorks((prev) =>
-        prev.map((w) => {
-          if (w.id !== workId || !w.seasons) return w;
-          return {
-            ...w,
-            seasons: w.seasons.map((s) =>
-              s.seasonNumber !== seasonNum
-                ? s
-                : {
-                    ...s,
-                    episodes: s.episodes.map((ep) =>
-                      ep.episodeNumber <= epNum ? { ...ep, watched: true, watchCount: Math.max(1, ep.watchCount) } : ep,
-                    ),
-                  },
-            ),
-          };
-        }),
-      );
-      notify(`已将本季第 1 集至 E${epNum} 全部标为已看`);
+    async (workId: string, seasonId: string, epNum: number) => {
+      try {
+        const updated = await kinoApi.markEpisodesUpTo(seasonId, epNum);
+        setWorks((prev) => prev.map((w) => (w.id === workId ? updated : w)));
+        notify(`已将本季第 1 集至 E${epNum} 全部标为已看`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '标记失败');
+      }
     },
     [notify],
   );
 
   const markSeasonWatched = useCallback(
-    (workId: string, seasonNum: number) => {
-      setWorks((prev) =>
-        prev.map((w) => {
-          if (w.id !== workId || !w.seasons) return w;
-          return {
-            ...w,
-            seasons: w.seasons.map((s) =>
-              s.seasonNumber !== seasonNum
-                ? s
-                : {
-                    ...s,
-                    status: 'watched',
-                    episodes: s.episodes.map((ep) => ({ ...ep, watched: true, watchCount: Math.max(1, ep.watchCount) })),
-                  },
-            ),
-          };
-        }),
-      );
-      notify(`已将第 ${seasonNum} 季全部正片集标为已看`);
+    async (workId: string, seasonId: string, seasonNum: number) => {
+      try {
+        const updated = await kinoApi.markSeasonWatched(seasonId, true);
+        setWorks((prev) => prev.map((w) => (w.id === workId ? updated : w)));
+        notify(`已将第 ${seasonNum} 季全部正片集标为已看`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '标整季已看失败');
+      }
     },
     [notify],
   );
 
   const setEpisodeRating = useCallback(
-    (workId: string, seasonNum: number, epId: string, rating: number) => {
-      setWorks((prev) =>
-        prev.map((w) => {
-          if (w.id !== workId || !w.seasons) return w;
-          return {
-            ...w,
-            seasons: w.seasons.map((s) =>
-              s.seasonNumber !== seasonNum
-                ? s
-                : {
-                    ...s,
-                    episodes: s.episodes.map((ep) => (ep.id === epId ? { ...ep, rating } : ep)),
-                  },
-            ),
-          };
-        }),
-      );
-      notify(`单集评分已保存：★ ${rating.toFixed(1)}`);
+    async (workId: string, epId: string, rating: number) => {
+      try {
+        const updated = await kinoApi.patchEpisode(epId, { rating });
+        setWorks((prev) => prev.map((w) => (w.id === workId ? updated : w)));
+        notify(`单集评分已保存：★ ${rating.toFixed(1)}`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '保存单集评分失败');
+      }
     },
     [notify],
   );
-
-  const updatePlaybackProgress = useCallback((workId: string, sec: number) => {
-    setWorks((prev) =>
-      prev.map((w) => (w.id === workId ? { ...w, activeProgressSec: Math.round(sec), hiddenFromContinue: false } : w)),
-    );
-  }, []);
-
-  const createCollection = useCallback(
-    (name: string, kind: 'ordered' | 'curated', description: string) => {
-      const id = `col_${Date.now()}`;
-      setCollections((prev) => [{ id, name, kind, description, workIds: ['work_8f2a9c', 'work_2e8c10'] }, ...prev]);
-      notify(`已创建${kind === 'ordered' ? '有序系列' : '主题片单'}「${name}」`);
-    },
-    [notify],
-  );
-
-  const reorderCollectionItem = useCallback((colId: string, workId: string, dir: -1 | 1) => {
-    setCollections((prev) =>
-      prev.map((c) => {
-        if (c.id !== colId) return c;
-        const idx = c.workIds.indexOf(workId);
-        const nextIdx = idx + dir;
-        if (idx < 0 || nextIdx < 0 || nextIdx >= c.workIds.length) return c;
-        const copy = [...c.workIds];
-        [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
-        return { ...c, workIds: copy };
-      }),
-    );
-  }, []);
 
   const batchAddTag = useCallback(
-    (workIds: string[], tag: string) => {
-      setWorks((prev) =>
-        prev.map((w) => (workIds.includes(w.id) && !w.tags.includes(tag) ? { ...w, tags: [...w.tags, tag] } : w)),
-      );
-      notify(`已为 ${workIds.length} 部作品添加标签「#${tag}」`);
+    async (workIds: string[], tag: string) => {
+      try {
+        await kinoApi.batchWorks(workIds, 'add_tag', tag);
+        await refreshAll();
+        notify(`已为 ${workIds.length} 部作品添加标签「#${tag}」`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '批量打标签失败');
+      }
     },
-    [notify],
+    [notify, refreshAll],
   );
 
   const batchAddToCollection = useCallback(
-    (workIds: string[], colId: string) => {
-      const target = collections.find((c) => c.id === colId);
-      setCollections((prev) =>
-        prev.map((c) => (c.id !== colId ? c : { ...c, workIds: [...new Set([...c.workIds, ...workIds])] })),
-      );
-      notify(`已将 ${workIds.length} 部作品加入「${target?.name ?? '合集'}」`);
+    async (workIds: string[], colId: string) => {
+      try {
+        await kinoApi.batchWorks(workIds, 'add_collection', colId);
+        await refreshAll();
+        const target = collections.find((c) => c.id === colId);
+        notify(`已将 ${workIds.length} 部作品加入「${target?.name ?? '合集'}」`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '加入合集失败');
+      }
     },
-    [collections, notify],
+    [collections, notify, refreshAll],
+  );
+
+  const batchRetryPrep = useCallback(
+    async (workIds: string[]) => {
+      try {
+        const res = await kinoApi.batchWorks(workIds, 'retry_prep');
+        void refreshOps();
+        notify(`已将 ${res.queued ?? workIds.length} 项媒体重新入队预处理`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '重跑预处理失败');
+      }
+    },
+    [notify, refreshOps],
+  );
+
+  const createCollection = useCallback(
+    async (name: string, kind: 'ordered' | 'curated', description: string) => {
+      try {
+        const col = await kinoApi.createCollection(name, kind, description);
+        setCollections((prev) => [col, ...prev]);
+        notify(`已创建${kind === 'ordered' ? '有序系列' : '主题片单'}「${col.name}」`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '创建合集失败');
+      }
+    },
+    [notify],
+  );
+
+  const reorderCollectionItem = useCallback(
+    async (colId: string, workId: string, dir: -1 | 1) => {
+      const target = collections.find((c) => c.id === colId);
+      if (!target) return;
+      const idx = target.workIds.indexOf(workId);
+      const nextIdx = idx + dir;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= target.workIds.length) return;
+      const copy = [...target.workIds];
+      [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
+      setCollections((prev) => prev.map((c) => (c.id === colId ? { ...c, workIds: copy } : c)));
+      try {
+        await kinoApi.reorderCollection(colId, copy);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '重排失败');
+        void refreshAll();
+      }
+    },
+    [collections, notify, refreshAll],
   );
 
   const mergeDuplicatePerson = useCallback(
-    (personId: string) => {
-      setPersons((prev) =>
-        prev.map((p) =>
-          p.id !== personId
-            ? p
-            : {
-                ...p,
-                aliases: [...new Set([...p.aliases, p.duplicateCandidate?.name ?? ''].filter(Boolean))],
-                duplicateCandidate: undefined,
-              },
-        ),
-      );
-      setWorks((prev) => {
-        const existingIds = new Set(prev.map((w) => w.id));
-        const toAdd = MERGED_DUPLICATE_WORKS.filter((w) => !existingIds.has(w.id));
-        return [...prev, ...toAdd];
-      });
-      notify('已完成原子合并：2 部作品与别名已归拢至主影人档案');
+    async (targetPersonId: string, sourcePersonId: string) => {
+      try {
+        await kinoApi.mergePerson(targetPersonId, sourcePersonId);
+        await refreshAll();
+        notify('已完成原子合并：作品关联与别名已归拢至主影人档案');
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '影人合并失败');
+      }
     },
-    [notify],
+    [notify, refreshAll],
   );
 
   const addWatchLog = useCallback(
-    (entry: Omit<WatchLog, 'id'>, createArchiveWork?: { title: string; year: number }) => {
-      let resolvedWorkId = entry.workId;
-      if (createArchiveWork) {
-        resolvedWorkId = `work_arch_${Date.now()}`;
-        const newWork: Work = {
-          id: resolvedWorkId,
-          kind: 'movie',
-          title: createArchiveWork.title,
-          originalTitle: createArchiveWork.title,
-          sortTitle: createArchiveWork.title.toLowerCase(),
-          year: createArchiveWork.year,
-          region: '美国',
-          genres: ['剧情'],
-          runtimeMin: entry.durationMin,
-          synopsis: '通过影院观影补录创建的「仅档案」条目，后续接入视频原件后可随时一键绑定。',
-          backdropUrl: '/mock/still-dawn.jpg',
-          posterTone: ['#241926', '#613c52', '#130e14'],
-          posterAccent: '#e5b769',
-          status: 'watched',
-          rating: entry.rating,
-          shortReview: entry.note,
-          tags: ['影院补录'],
-          externalIds: {},
-          credits: [],
-          hasMedia: false,
-          activeProgressSec: 0,
-          isRewatching: false,
-          hiddenFromContinue: false,
-          watchCount: 1,
-        };
-        setWorks((prev) => [newWork, ...prev]);
+    async (entry: Record<string, unknown>) => {
+      try {
+        const created = await kinoApi.createLog(entry);
+        setLogs((prev) => [created, ...prev]);
+        await refreshAll();
+        notify(`已写入观影时间线：《${created.workTitle}》`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '保存观影日志失败');
       }
-      setLogs((prev) => [{ ...entry, id: `log_${Date.now()}`, workId: resolvedWorkId }, ...prev]);
-      notify(`已写入观影时间线：《${entry.workTitle}》${createArchiveWork ? '（同步建档为仅档案）' : ''}`);
     },
-    [notify],
-  );
-
-  const addHighlight = useCallback(
-    (hl: Omit<Highlight, 'id' | 'createdAt'>) => {
-      const today = '2026-12-25';
-      setHighlights((prev) => [{ ...hl, id: `hl_${Date.now()}`, createdAt: today }, ...prev]);
-      notify('已抽取原画高光（自动 HDR→SDR 色调映射）并同步打点');
-    },
-    [notify],
+    [notify, refreshAll],
   );
 
   const updateHighlightNote = useCallback(
-    (id: string, note: string, starred?: boolean) => {
-      setHighlights((prev) =>
-        prev.map((h) => (h.id === id ? { ...h, note, starred: starred ?? h.starred } : h)),
-      );
-      notify('高光批注已就地保存');
+    async (id: string, note: string, starred?: boolean, burnSubtitle?: boolean) => {
+      try {
+        const updated = await kinoApi.patchHighlight(id, { note, starred, burnSubtitle });
+        setHighlights((prev) => prev.map((h) => (h.id === id ? updated : h)));
+        notify('高光批注已就地保存');
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '保存高光失败');
+      }
     },
     [notify],
   );
 
-  const importLocalMount = useCallback(
-    (mountId: string) => {
-      const item = localMounts.find((m) => m.id === mountId);
-      if (!item) return;
-      setLocalMounts((prev) => prev.filter((m) => m.id !== mountId));
-      if (item.targetWorkId) {
-        setWorks((prev) =>
-          prev.map((w) =>
-            w.id !== item.targetWorkId
-              ? w
-              : {
-                  ...w,
-                  hasMedia: true,
-                  media: {
-                    fileSizeGB: item.sizeGB,
-                    resolution: item.kind === 'movie' ? '4K HDR10' : '1080p · S1',
-                    videoCodec: 'HEVC 10-bit',
-                    bitrateMbps: 21.5,
-                    audioTracks: [{ id: 'ai1', label: '英语原声 · TrueHD', lang: 'en', codec: 'TrueHD', channels: '7.1' }],
-                    subtitles: [{ id: 'si1', label: '中英双字（已自动转 UTF-8）', lang: 'zh', format: 'ASS', external: true, offsetSec: 0 }],
-                    playTier: 'L2',
-                    hasZhSub: true,
-                  },
-                },
-          ),
-        );
-      }
-      notify(`已从外接硬盘直读导入并校验 SHA-256：${item.label}（原盘保持只读）`);
-    },
-    [localMounts, notify],
-  );
-
   const submitExportTask = useCallback(
-    (workId: string, profile: string, sizeGB: number) => {
-      const w = works.find((x) => x.id === workId);
-      setExports((prev) => [
-        {
-          id: `exp_${Date.now()}`,
-          workTitle: w?.title ?? '影片',
-          profile,
-          sizeGB,
-          status: 'encoding',
-          progressPct: 12,
-          etaText: '排队中（低优先级不抢占播放）',
-          publicReusable: !profile.includes('硬烧'),
-          daysLeft: 7,
-        },
-        ...prev,
-      ]);
-      notify(`已提交 RTX 3070 后台轻量导出：${w?.title ?? ''}`);
+    async (workId: string, profile: string, subMode = 'soft', subtitleId?: string, episodeId?: string) => {
+      try {
+        await kinoApi.createExport({ workId, episodeId, profile, subMode, subtitleId });
+        await refreshOps();
+        notify('已提交 RTX 3070 后台轻量导出任务（不抢占实时播放）');
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '提交导出任务失败');
+      }
     },
-    [works, notify],
+    [notify, refreshOps],
   );
 
-  const revokeAllTokens = useCallback(() => {
-    setTokens([]);
-    notify('已吊销全部外部播放器 12h 签名直链令牌');
+  const deleteExportTask = useCallback(
+    async (exportId: string) => {
+      try {
+        await kinoApi.deleteExport(exportId);
+        await refreshOps();
+        notify('已删除离线导出文件');
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '删除导出失败');
+      }
+    },
+    [notify, refreshOps],
+  );
+
+  const revokeAllTokens = useCallback(async () => {
+    try {
+      await kinoApi.revokeAllTokens();
+      setTokens([]);
+      notify('已吊销全部外部播放器 12h 签名直链令牌');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '吊销令牌失败');
+    }
   }, [notify]);
 
   const restoreTrashItem = useCallback(
-    (trashId: string) => {
-      const item = trash.find((t) => t.id === trashId);
-      if (!item) return;
-      setTrash((prev) => prev.filter((t) => t.id !== trashId));
-      if (item.workId) {
-        setWorks((prev) =>
-          prev.map((w) =>
-            w.id !== item.workId
-              ? w
-              : {
-                  ...w,
-                  hasMedia: true,
-                  media: {
-                    fileSizeGB: item.sizeGB,
-                    resolution: '4K HDR10',
-                    videoCodec: 'HEVC 10-bit',
-                    bitrateMbps: 22.4,
-                    audioTracks: [{ id: 'ar1', label: '原声 · TrueHD', lang: 'en', codec: 'TrueHD', channels: '7.1' }],
-                    subtitles: [{ id: 'sr1', label: '中英双字', lang: 'zh', format: 'ASS', external: true, offsetSec: 0 }],
-                    playTier: 'L2',
-                    hasZhSub: true,
-                  },
-                },
-          ),
-        );
+    async (trashId: string) => {
+      try {
+        await kinoApi.restoreTrash(trashId);
+        await refreshAll();
+        notify('已从回收站一键还原');
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '还原失败');
       }
-      notify(`已从回收站还原：${item.title}`);
     },
-    [trash, notify],
+    [notify, refreshAll],
   );
 
-  const emptyTrash = useCallback(() => {
-    const freed = trash.reduce((s, t) => s + t.sizeGB, 0);
-    setTrash([]);
-    notify(`已物理清空回收站，释放 ${freed.toFixed(1)} GB nas 空间`);
-  }, [trash, notify]);
+  const emptyTrash = useCallback(async () => {
+    try {
+      const res = await kinoApi.emptyTrash();
+      await refreshAll();
+      notify(`已物理清空回收站，释放 ${(res.freedGB ?? 0).toFixed(1)} GB nas 空间`);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '清空回收站失败');
+    }
+  }, [notify, refreshAll]);
 
   const value = useMemo<KinoStoreValue>(
     () => ({
       route,
       navigate,
       goBack,
+      loading,
       works,
       persons,
       collections,
       logs,
       highlights,
-      localMounts,
       exports,
       tokens,
       trash,
+      fonts,
+      jobs,
+      telemetry,
       toast,
       notify,
       dismissToast,
+      refreshAll,
+      refreshWork,
+      refreshOps,
+      createWork,
       setWorkStatus,
       setWorkRating,
       updateWorkMetadata,
@@ -607,17 +604,16 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
       markEpisodesUpTo,
       markSeasonWatched,
       setEpisodeRating,
-      updatePlaybackProgress,
-      createCollection,
-      reorderCollectionItem,
       batchAddTag,
       batchAddToCollection,
+      batchRetryPrep,
+      createCollection,
+      reorderCollectionItem,
       mergeDuplicatePerson,
       addWatchLog,
-      addHighlight,
       updateHighlightNote,
-      importLocalMount,
       submitExportTask,
+      deleteExportTask,
       revokeAllTokens,
       restoreTrashItem,
       emptyTrash,
@@ -631,18 +627,25 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
       route,
       navigate,
       goBack,
+      loading,
       works,
       persons,
       collections,
       logs,
       highlights,
-      localMounts,
       exports,
       tokens,
       trash,
+      fonts,
+      jobs,
+      telemetry,
       toast,
       notify,
       dismissToast,
+      refreshAll,
+      refreshWork,
+      refreshOps,
+      createWork,
       setWorkStatus,
       setWorkRating,
       updateWorkMetadata,
@@ -653,17 +656,16 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
       markEpisodesUpTo,
       markSeasonWatched,
       setEpisodeRating,
-      updatePlaybackProgress,
-      createCollection,
-      reorderCollectionItem,
       batchAddTag,
       batchAddToCollection,
+      batchRetryPrep,
+      createCollection,
+      reorderCollectionItem,
       mergeDuplicatePerson,
       addWatchLog,
-      addHighlight,
       updateHighlightNote,
-      importLocalMount,
       submitExportTask,
+      deleteExportTask,
       revokeAllTokens,
       restoreTrashItem,
       emptyTrash,

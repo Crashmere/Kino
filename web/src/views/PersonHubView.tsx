@@ -1,16 +1,18 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Dices, GitMerge, LayoutGrid, List } from 'lucide-react';
+import { kinoApi } from '../api/client';
 import { KinoSelect } from '../components/KinoSelect';
 import { PosterCard } from '../components/PosterCard';
 import { WorkbenchDialog } from '../components/WorkbenchDialog';
 import { RollingNumber, useSlidingIndicator } from '../core/motion';
 import { useKino } from '../core/store';
+import type { Person, Work } from '../types';
 
 export function PersonHubView({ personId }: { personId?: string }) {
   const { persons, works, navigate, openRoll, mergeDuplicatePerson } = useKino();
-  const person = persons.find((p) => p.id === personId) ?? persons[0];
+  const [detail, setDetail] = useState<{ person: Person; works: Work[] } | null>(null);
 
-  const [roleFilter, setRoleFilter] = useState<'all' | '导演' | '编剧'>('all');
+  const [roleFilter, setRoleFilter] = useState<'all' | '导演' | '编剧' | '主演'>('all');
   const [sortBy, setSortBy] = useState<'year' | 'rating'>('year');
   const [viewMode, setViewMode] = useState<'poster' | 'table'>('poster');
   const [mergeOpen, setMergeOpen] = useState(false);
@@ -18,19 +20,41 @@ export function PersonHubView({ personId }: { personId?: string }) {
   const viewPillRef = useRef<HTMLDivElement>(null);
   useSlidingIndicator(viewPillRef, viewMode);
 
+  const resolvedId = personId || persons[0]?.id;
+
+  useEffect(() => {
+    if (!resolvedId) return;
+    const ctrl = new AbortController();
+    kinoApi
+      .getPerson(resolvedId, ctrl.signal)
+      .then((res) => setDetail(res))
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [resolvedId, persons, works]);
+
+  const person = detail?.person ?? persons.find((p) => p.id === resolvedId);
   const allPersonWorks = useMemo(
-    () => works.filter((w) => w.credits.some((c) => c.personId === person.id)),
-    [works, person.id],
+    () => detail?.works ?? works.filter((w) => w.credits.some((c) => c.personId === resolvedId)),
+    [detail, works, resolvedId],
   );
 
   const visibleWorks = useMemo(() => {
+    if (!person) return [];
     const list = allPersonWorks.filter((w) =>
       roleFilter === 'all' ? true : w.credits.some((c) => c.personId === person.id && c.role === roleFilter),
     );
     return [...list].sort((a, b) =>
       sortBy === 'rating' ? (b.rating ?? 0) - (a.rating ?? 0) : b.year - a.year,
     );
-  }, [allPersonWorks, roleFilter, person.id, sortBy]);
+  }, [allPersonWorks, roleFilter, person, sortBy]);
+
+  if (!person) {
+    return (
+      <div className="kino-container view-enter" style={{ paddingTop: 120, color: 'var(--k-text-3)', fontSize: 13 }}>
+        暂无影人信息
+      </div>
+    );
+  }
 
   const total = allPersonWorks.length;
   const watched = allPersonWorks.filter((w) => w.status === 'watched').length;
@@ -38,13 +62,14 @@ export function PersonHubView({ personId }: { personId?: string }) {
 
   return (
     <div className="view-enter">
-      {/* Atmospheric Person Hero */}
       <section className="person-hero">
-        <img
-          src={person.backdropUrl}
-          alt=""
-          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', opacity: 0.28 }}
-        />
+        {person.backdropUrl && (
+          <img
+            src={person.backdropUrl}
+            alt=""
+            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', opacity: 0.28 }}
+          />
+        )}
         <div
           style={{
             position: 'absolute',
@@ -59,8 +84,12 @@ export function PersonHubView({ personId }: { personId?: string }) {
             <div style={{ minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--k-text-3)' }}>
                 <span>影人聚合页 · Person Hub</span>
-                <span>·</span>
-                <span className="k-mono">TMDB #{person.tmdbId}</span>
+                {person.tmdbId && (
+                  <>
+                    <span>·</span>
+                    <span className="k-mono">TMDB #{person.tmdbId}</span>
+                  </>
+                )}
               </div>
               <h1 className="page-title-serif" style={{ marginTop: 4 }}>{person.name}</h1>
               <p style={{ fontSize: 13, color: 'var(--k-text-2)', marginTop: 4 }}>
@@ -104,19 +133,7 @@ export function PersonHubView({ personId }: { personId?: string }) {
                   justifyContent: 'center',
                 }}
               >
-                <div
-                  style={{
-                    width: 38,
-                    height: 38,
-                    borderRadius: '50%',
-                    background: 'var(--k-surface)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: 12,
-                    fontWeight: 600,
-                  }}
-                >
+                <div style={{ width: 38, height: 38, borderRadius: '50%', background: 'var(--k-surface)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, fontWeight: 600 }}>
                   <RollingNumber value={`${pct}%`} />
                 </div>
               </div>
@@ -140,13 +157,8 @@ export function PersonHubView({ personId }: { personId?: string }) {
       <div className="kino-container" style={{ display: 'flex', flexDirection: 'column', gap: 22 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', gap: 8 }}>
-            {(['all', '导演', '编剧'] as const).map((r) => (
-              <button
-                key={r}
-                type="button"
-                className={`preset-chip ${roleFilter === r ? 'is-active' : ''}`}
-                onClick={() => setRoleFilter(r)}
-              >
+            {(['all', '导演', '编剧', '主演'] as const).map((r) => (
+              <button key={r} type="button" className={`preset-chip ${roleFilter === r ? 'is-active' : ''}`} onClick={() => setRoleFilter(r)}>
                 {r === 'all' ? `全部参演 (${total})` : r}
               </button>
             ))}
@@ -169,22 +181,10 @@ export function PersonHubView({ personId }: { personId?: string }) {
               <Dices size={14} /> Roll
             </button>
             <div ref={viewPillRef} className="segmented-pill motion-tabs">
-              <button
-                type="button"
-                aria-label="海报墙视图"
-                title="海报墙"
-                className={`segmented-btn ${viewMode === 'poster' ? 'is-active' : ''}`}
-                onClick={() => setViewMode('poster')}
-              >
+              <button type="button" aria-label="海报墙视图" className={`segmented-btn ${viewMode === 'poster' ? 'is-active' : ''}`} onClick={() => setViewMode('poster')}>
                 <LayoutGrid size={13} />
               </button>
-              <button
-                type="button"
-                aria-label="紧凑表格视图"
-                title="紧凑表格"
-                className={`segmented-btn ${viewMode === 'table' ? 'is-active' : ''}`}
-                onClick={() => setViewMode('table')}
-              >
+              <button type="button" aria-label="紧凑表格视图" className={`segmented-btn ${viewMode === 'table' ? 'is-active' : ''}`} onClick={() => setViewMode('table')}>
                 <List size={13} />
               </button>
             </div>
@@ -194,18 +194,8 @@ export function PersonHubView({ personId }: { personId?: string }) {
         {viewMode === 'poster' ? (
           <div className="poster-grid-5">
             {visibleWorks.map((w) => {
-              const roles = w.credits
-                .filter((c) => c.personId === person.id)
-                .map((c) => c.role)
-                .join(' / ');
-              return (
-                <PosterCard
-                  key={w.id}
-                  work={w}
-                  subtitleOverride={roles}
-                  onOpen={(id) => navigate({ page: 'detail', id })}
-                />
-              );
+              const roles = w.credits.filter((c) => c.personId === person.id).map((c) => c.role).join(' / ');
+              return <PosterCard key={w.id} work={w} subtitleOverride={roles} onOpen={(id) => navigate({ page: 'detail', id })} />;
             })}
           </div>
         ) : (
@@ -223,19 +213,13 @@ export function PersonHubView({ personId }: { personId?: string }) {
                 {visibleWorks.map((w) => (
                   <tr key={w.id} onClick={() => navigate({ page: 'detail', id: w.id })}>
                     <td>
-                      <strong>{w.title}</strong>{' '}
-                      <span style={{ color: 'var(--k-text-3)', marginLeft: 4 }}>{w.year}</span>
+                      <strong>{w.title}</strong> <span style={{ color: 'var(--k-text-3)', marginLeft: 4 }}>{w.year || ''}</span>
                     </td>
                     <td style={{ color: 'var(--k-text-2)' }}>
-                      {w.credits
-                        .filter((c) => c.personId === person.id)
-                        .map((c) => c.role)
-                        .join(' / ')}
+                      {w.credits.filter((c) => c.personId === person.id).map((c) => c.role).join(' / ')}
                     </td>
                     <td>
-                      <span className={w.hasMedia ? 'k-badge-spec' : 'k-badge-archive'}>
-                        {w.hasMedia ? w.media?.resolution : '仅档案'}
-                      </span>
+                      <span className={w.hasMedia ? 'k-badge-spec' : 'k-badge-archive'}>{w.hasMedia ? w.media?.resolution : '仅档案'}</span>
                     </td>
                     <td className="k-nums" style={{ textAlign: 'right', color: 'var(--k-gold)', fontWeight: 600 }}>
                       {w.rating != null ? `★ ${w.rating.toFixed(1)}` : '—'}
@@ -248,43 +232,35 @@ export function PersonHubView({ personId }: { personId?: string }) {
         )}
       </div>
 
-      {/* L4 Merge Person Diff Workbench */}
       <WorkbenchDialog open={mergeOpen} onClose={() => setMergeOpen(false)}>
         {person.duplicateCandidate && (
           <div style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 18 }}>
             <h3 style={{ fontSize: 16, fontWeight: 600 }}>合并重复影人 · Merge Person</h3>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
               <div style={{ padding: 14, borderRadius: 'var(--k-radius-md)', background: 'var(--k-bg)', border: '1px solid var(--k-accent-border)' }}>
-                <span style={{ padding: '2px 7px', borderRadius: 5, background: 'var(--k-accent)', color: '#fff', fontSize: 11.5, fontWeight: 600 }}>
-                  保留主影人
-                </span>
+                <span style={{ padding: '2px 7px', borderRadius: 5, background: 'var(--k-accent)', color: '#fff', fontSize: 11.5, fontWeight: 600 }}>保留主影人</span>
                 <div style={{ fontSize: 15, fontWeight: 600, marginTop: 10 }}>{person.name}</div>
-                <div style={{ fontSize: 12, color: 'var(--k-text-2)', marginTop: 4 }}>
-                  现有 {total} 部作品 · TMDB #{person.tmdbId}
-                </div>
+                <div style={{ fontSize: 12, color: 'var(--k-text-2)', marginTop: 4 }}>现有 {total} 部作品</div>
               </div>
               <div style={{ padding: 14, borderRadius: 'var(--k-radius-md)', background: 'var(--k-bg)', border: '1px solid var(--k-hairline)' }}>
-                <span style={{ padding: '2px 7px', borderRadius: 5, background: 'rgba(255,255,255,0.08)', color: 'var(--k-text-2)', fontSize: 11.5 }}>
-                  待合并来源
-                </span>
+                <span style={{ padding: '2px 7px', borderRadius: 5, background: 'rgba(255,255,255,0.08)', color: 'var(--k-text-2)', fontSize: 11.5 }}>待合并来源</span>
                 <div style={{ fontSize: 15, fontWeight: 600, marginTop: 10 }}>{person.duplicateCandidate.name}</div>
                 <div style={{ fontSize: 12, color: 'var(--k-text-2)', marginTop: 4 }}>
-                  {person.duplicateCandidate.sampleTitles.join('、')}
+                  {person.duplicateCandidate.sampleTitles.join('、') || `${person.duplicateCandidate.workCount} 部作品`}
                 </div>
               </div>
             </div>
             <p style={{ fontSize: 12.5, color: 'var(--k-text-2)', lineHeight: 1.6 }}>
-              原子迁移全部 WorkCredit 关联至主影人、自动合并别名与外部参考 ID，并移除重复行（合并后馆藏汇总为 {total + person.duplicateCandidate.workCount} 部）。
+              原子迁移全部 WorkCredit 关联至主影人、自动合并别名与外部参考 ID，并移除重复行。
             </p>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-              <button type="button" className="k-btn-ghost" onClick={() => setMergeOpen(false)}>
-                取消
-              </button>
+              <button type="button" className="k-btn-ghost" onClick={() => setMergeOpen(false)}>取消</button>
               <button
                 type="button"
                 className="k-btn-ivory motion-press"
-                onClick={() => {
-                  mergeDuplicatePerson(person.id);
+                onClick={async () => {
+                  const srcId = person.duplicateCandidate!.id;
+                  await mergeDuplicatePerson(person.id, srcId);
                   setMergeOpen(false);
                 }}
               >

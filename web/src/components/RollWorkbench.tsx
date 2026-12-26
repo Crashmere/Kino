@@ -15,10 +15,11 @@ export function RollWorkbench() {
   }, [rollPool]);
 
   const pick = rollPool && rollPool.length > 0 ? rollPool[idx % rollPool.length] : null;
+  const coverSrc = pick ? pick.posterUrl || pick.backdropUrl : '';
 
   const endTimeText = (() => {
     if (!pick) return '';
-    const d = new Date(Date.now() + pick.runtimeMin * 60_000);
+    const d = new Date(Date.now() + Math.max(1, pick.runtimeMin || 110) * 60_000);
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   })();
 
@@ -52,11 +53,20 @@ export function RollWorkbench() {
                 background: 'var(--k-bg)',
               }}
             >
-              <img
-                src={pick.backdropUrl}
-                alt={pick.title}
-                style={{ width: 96, height: 142, objectFit: 'cover', borderRadius: 10, flexShrink: 0 }}
-              />
+              <div
+                style={{
+                  width: 96,
+                  height: 142,
+                  borderRadius: 10,
+                  overflow: 'hidden',
+                  flexShrink: 0,
+                  background: `linear-gradient(155deg, ${pick.posterTone[0]}, ${pick.posterTone[1]})`,
+                }}
+              >
+                {coverSrc && (
+                  <img src={coverSrc} alt={pick.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                )}
+              </div>
               <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 8 }}>
                 <div>
                   <span className={pick.hasMedia ? 'k-badge-spec' : 'k-badge-archive'}>
@@ -66,10 +76,10 @@ export function RollWorkbench() {
                     {pick.title}
                   </h4>
                   <p style={{ fontSize: 12.5, color: 'var(--k-text-2)', marginTop: 4 }}>
-                    {pick.year} · {pick.region} · {pick.runtimeMin} 分钟
+                    {pick.year || '—'} · {pick.region || '未知地区'} · {pick.runtimeMin || 0} 分钟
                   </p>
                   <p className="k-clamp-2" style={{ fontSize: 12.5, color: 'var(--k-text-3)', marginTop: 6 }}>
-                    {pick.synopsis}
+                    {pick.synopsis || '暂无简介'}
                   </p>
                 </div>
                 <div className="k-nums" style={{ fontSize: 12, color: 'var(--k-gold)' }}>

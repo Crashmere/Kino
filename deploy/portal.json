@@ -38,7 +38,7 @@
       "purpose": "已删除或释放片源暂存目录，14 天宽限期内可一键还原。",
       "kind": "cache",
       "browse": false,
-      "cleanup": true
+      "cleanup": false
     },
     {
       "id": "cache",
@@ -47,7 +47,7 @@
       "purpose": "HLS 临时分片、RTX 3070 离线轻量 MP4 导出版（兼供公网 L1 复用）、雪碧图、缩略图与 CUDA 缓存。",
       "kind": "cache",
       "browse": false,
-      "cleanup": true
+      "cleanup": false
     },
     {
       "id": "uploads",
@@ -56,7 +56,7 @@
       "purpose": "未完成的 64-128 MiB 断点续传临时分片。",
       "kind": "cache",
       "browse": false,
-      "cleanup": true
+      "cleanup": false
     },
     {
       "id": "config",
@@ -78,12 +78,40 @@
     }
   ],
   "apis": [
-    { "method": "GET", "path": "/healthz", "description": "直连数据库与 5 目录健康检查" },
-    { "method": "GET", "path": "/kino/healthz", "description": "前缀健康检查" },
-    { "method": "GET", "path": "/kino/api/home", "description": "放映厅首页聚合" },
-    { "method": "GET", "path": "/kino/api/works", "description": "片库查询、筛选与排序" },
-    { "method": "POST", "path": "/kino/api/playback/plan", "description": "L1/L2/L3 播放分级与会话创建" },
-    { "method": "GET", "path": "/kino/ingest/v1/diagnostics", "description": "Agent 独立 Bearer 鉴权只读诊断与入库通道" },
-    { "method": "GET", "path": "/kino/ext/v1/{token}/media", "description": "12h 单文件签名直链（外部播放器）" }
+    {
+      "method": "GET",
+      "path": "/healthz",
+      "description": "直连数据库与 5 目录健康检查"
+    },
+    {
+      "method": "GET",
+      "path": "/kino/healthz",
+      "description": "前缀健康检查"
+    },
+    {
+      "method": "GET",
+      "path": "/kino/api/home",
+      "description": "放映厅首页聚合"
+    },
+    {
+      "method": "GET",
+      "path": "/kino/api/works",
+      "description": "片库查询、筛选与排序"
+    },
+    {
+      "method": "POST",
+      "path": "/kino/api/playback/plan",
+      "description": "L1/L2/L3 播放分级与会话创建"
+    },
+    {
+      "method": "GET",
+      "path": "/kino/ingest/v1/diagnostics",
+      "description": "Agent 独立 Bearer 鉴权只读诊断与入库通道"
+    },
+    {
+      "method": "GET",
+      "path": "/kino/ext/v1/{token}/media",
+      "description": "12h 单文件签名直链（外部播放器）"
+    }
   ]
 }

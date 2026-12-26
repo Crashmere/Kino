@@ -482,7 +482,6 @@ func (s *Service) RunLocalImportJob(ctx context.Context, jobID string, p LocalIm
 		grouped = append(grouped, epFile{season: sea, ep: ep, path: vp})
 		seasonsMap[sea] = append(seasonsMap[sea], store.EpisodeInput{
 			EpisodeNumber: ep,
-			Title:         fmt.Sprintf("第 %d 集", ep),
 		})
 	}
 

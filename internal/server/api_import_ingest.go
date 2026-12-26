@@ -37,9 +37,16 @@ func (s *Server) registerImportRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/fonts", s.apiUploadFont)
 	mux.HandleFunc("GET /api/fonts/file/{id}", s.apiServeFontFile)
 	mux.HandleFunc("DELETE /api/fonts/{id}", s.apiDeleteFont)
+
+	// Parity helpers for loopback CLI clients
+	mux.HandleFunc("GET /api/diagnostics", s.ingestDiagnostics)
+	mux.HandleFunc("GET /api/lookup", s.ingestLookup)
+	mux.HandleFunc("POST /api/series/{id}/seasons/{num}/batch", s.ingestSeriesSeasonBatch)
+	mux.HandleFunc("POST /api/targets/{id}/artwork/{kind}", s.ingestUploadArtwork)
 }
 
 func (s *Server) registerIngestV1Routes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /ingest/v1/system/telemetry", s.apiSystemTelemetry)
 	mux.HandleFunc("GET /ingest/v1/diagnostics", s.ingestDiagnostics)
 	mux.HandleFunc("GET /ingest/v1/lookup", s.ingestLookup)
 
@@ -50,13 +57,41 @@ func (s *Server) registerIngestV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /ingest/v1/uploads/{id}/complete", s.apiCompleteUpload)
 	mux.HandleFunc("DELETE /ingest/v1/uploads/{id}", s.apiDeleteUpload)
 
+	// Local / USB drive inspection and direct import
+	mux.HandleFunc("GET /ingest/v1/import/local/browse", s.apiBrowseLocal)
+	mux.HandleFunc("POST /ingest/v1/import/local/scan", s.apiScanLocal)
+	mux.HandleFunc("POST /ingest/v1/import/local/commit", s.apiCommitLocalImport)
+
+	// Background jobs polling
+	mux.HandleFunc("GET /ingest/v1/jobs", s.apiListJobs)
+	mux.HandleFunc("GET /ingest/v1/jobs/{id}", s.apiGetJob)
+
 	// Declarative idempotent metadata + asset import
+	mux.HandleFunc("GET /ingest/v1/works", s.apiListWorks)
 	mux.HandleFunc("POST /ingest/v1/works", s.ingestCreateOrBindWork)
-	mux.HandleFunc("PATCH /ingest/v1/works/{id}", s.apiPatchWork)
+	mux.HandleFunc("GET /ingest/v1/works/{id}", s.apiGetWork)
+	mux.HandleFunc("PATCH /ingest/v1/works/{id}", s.ingestPatchWork)
 	mux.HandleFunc("POST /ingest/v1/series/{id}/seasons/{num}/batch", s.ingestSeriesSeasonBatch)
+	mux.HandleFunc("PATCH /ingest/v1/seasons/{id}", s.ingestPatchSeason)
+	mux.HandleFunc("PATCH /ingest/v1/episodes/{id}", s.ingestPatchEpisode)
+	mux.HandleFunc("POST /ingest/v1/episodes/{id}/still", s.apiUploadEpisodeStill)
 	mux.HandleFunc("POST /ingest/v1/targets/{workId}/subtitles", s.apiUploadSubtitle)
-	mux.HandleFunc("POST /ingest/v1/targets/{id}/artwork/{kind}", s.apiUploadWorkArtwork)
+	mux.HandleFunc("POST /ingest/v1/seasons/{id}/subtitles/batch", s.apiBatchSeasonSubtitles)
+	mux.HandleFunc("POST /ingest/v1/targets/{id}/artwork/{kind}", s.ingestUploadArtwork)
+	mux.HandleFunc("GET /ingest/v1/fonts", s.apiListFonts)
 	mux.HandleFunc("POST /ingest/v1/fonts", s.apiUploadFont)
+
+	// Collections, persons, and watch diary migration
+	mux.HandleFunc("GET /ingest/v1/collections", s.apiListCollections)
+	mux.HandleFunc("POST /ingest/v1/collections", s.apiCreateCollection)
+	mux.HandleFunc("GET /ingest/v1/collections/{id}", s.apiGetCollection)
+	mux.HandleFunc("PATCH /ingest/v1/collections/{id}", s.apiPatchCollection)
+	mux.HandleFunc("PUT /ingest/v1/collections/{id}/order", s.apiReorderCollection)
+	mux.HandleFunc("GET /ingest/v1/persons", s.apiListPersons)
+	mux.HandleFunc("GET /ingest/v1/persons/{id}", s.apiGetPerson)
+	mux.HandleFunc("POST /ingest/v1/persons/{id}/merge", s.apiMergePerson)
+	mux.HandleFunc("GET /ingest/v1/diary/logs", s.apiListLogs)
+	mux.HandleFunc("POST /ingest/v1/diary/logs", s.apiCreateLog)
 }
 
 func (s *Server) apiCreateUpload(w http.ResponseWriter, r *http.Request) {
@@ -441,10 +476,70 @@ func (s *Server) ingestLookup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"found": work != nil, "work": work})
 }
 
+func (s *Server) ingestPatchWork(w http.ResponseWriter, r *http.Request) {
+	var in store.PatchWorkInput
+	if err := decodeJSON(r, &in); err != nil {
+		handleErr(w, err)
+		return
+	}
+	if !in.ForceOverwrite {
+		in.FillEmptyOnly = true
+	}
+	work, err := s.store.PatchWork(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		handleErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, work)
+}
+
+func (s *Server) ingestPatchSeason(w http.ResponseWriter, r *http.Request) {
+	var in store.PatchSeasonInput
+	if err := decodeJSON(r, &in); err != nil {
+		handleErr(w, err)
+		return
+	}
+	if !in.ForceOverwrite {
+		in.FillEmptyOnly = true
+	}
+	work, err := s.store.PatchSeason(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		handleErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, work)
+}
+
+func (s *Server) ingestPatchEpisode(w http.ResponseWriter, r *http.Request) {
+	var in store.PatchEpisodeInput
+	if err := decodeJSON(r, &in); err != nil {
+		handleErr(w, err)
+		return
+	}
+	if !in.ForceOverwrite {
+		in.FillEmptyOnly = true
+	}
+	work, err := s.store.PatchEpisode(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		handleErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, work)
+}
+
+func (s *Server) ingestUploadArtwork(w http.ResponseWriter, r *http.Request) {
+	if strings.EqualFold(strings.TrimSpace(r.PathValue("kind")), "still") {
+		s.apiUploadEpisodeStill(w, r)
+		return
+	}
+	s.apiUploadWorkArtwork(w, r)
+}
+
 func (s *Server) ingestCreateOrBindWork(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		store.CreateWorkInput
 		WorkID       string `json:"workId,omitempty"`
+		EpisodeID    string `json:"episodeId,omitempty"`
 		UploadID     string `json:"uploadId,omitempty"`
 		SHA256       string `json:"sha256,omitempty"`
 		LocalPath    string `json:"localPath,omitempty"`
@@ -477,9 +572,10 @@ func (s *Server) ingestCreateOrBindWork(w http.ResponseWriter, r *http.Request) 
 			mode = "replace"
 		}
 		res, err := s.ingest.CompleteChunkedUpload(r.Context(), in.UploadID, ingest.CompleteUploadInput{
-			SHA256: in.SHA256,
-			Mode:   mode,
-			WorkID: workID,
+			SHA256:    in.SHA256,
+			Mode:      mode,
+			WorkID:    workID,
+			EpisodeID: strings.TrimSpace(in.EpisodeID),
 		})
 		if err != nil {
 			handleErr(w, err)
@@ -493,6 +589,7 @@ func (s *Server) ingestCreateOrBindWork(w http.ResponseWriter, r *http.Request) 
 		payload, _ := json.Marshal(ingest.LocalImportPayload{
 			Path:         in.LocalPath,
 			TargetWorkID: workID,
+			EpisodeID:    strings.TrimSpace(in.EpisodeID),
 			TransferMode: in.TransferMode,
 			Replace:      in.Replace,
 		})

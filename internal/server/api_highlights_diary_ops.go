@@ -51,6 +51,7 @@ func (s *Server) registerHighlightsDiaryOpsRoutes(mux *http.ServeMux) {
 
 	// Jobs, SHA-256 audit, Trash, Telemetry, Settings
 	mux.HandleFunc("GET /api/jobs", s.apiListJobs)
+	mux.HandleFunc("GET /api/jobs/{id}", s.apiGetJob)
 	mux.HandleFunc("POST /api/jobs/{id}/retry", s.apiRetryJob)
 	mux.HandleFunc("POST /api/audit/sha256", s.apiStartSHA256Audit)
 	mux.HandleFunc("GET /api/audit/sha256", s.apiLatestSHA256Audit)
@@ -762,6 +763,15 @@ func (s *Server) apiListJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": list})
+}
+
+func (s *Server) apiGetJob(w http.ResponseWriter, r *http.Request) {
+	job, err := s.store.GetJob(r.Context(), r.PathValue("id"))
+	if err != nil {
+		handleErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
 }
 
 func (s *Server) apiRetryJob(w http.ResponseWriter, r *http.Request) {

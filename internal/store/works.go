@@ -101,6 +101,7 @@ type PatchWorkInput struct {
 	DefaultAudioPref   *string         `json:"defaultAudioPref,omitempty"`
 	DefaultSubPref     *string         `json:"defaultSubPref,omitempty"`
 	HiddenFromContinue *bool           `json:"hiddenFromContinue,omitempty"`
+	FillEmptyOnly      bool            `json:"fillEmptyOnly,omitempty"`
 	ForceOverwrite     bool            `json:"forceOverwrite,omitempty"`
 }
 
@@ -114,18 +115,22 @@ type PatchSeasonInput struct {
 	ShortReview      *string  `json:"shortReview,omitempty"`
 	DefaultAudioLang *string  `json:"defaultAudioLang,omitempty"`
 	DefaultSubLang   *string  `json:"defaultSubLang,omitempty"`
+	FillEmptyOnly    bool     `json:"fillEmptyOnly,omitempty"`
+	ForceOverwrite   bool     `json:"forceOverwrite,omitempty"`
 }
 
 type PatchEpisodeInput struct {
-	Title       *string         `json:"title,omitempty"`
-	Synopsis    *string         `json:"synopsis,omitempty"`
-	AirDate     *string         `json:"airDate,omitempty"`
-	RuntimeMin  *int            `json:"runtimeMin,omitempty"`
-	Watched     *bool           `json:"watched,omitempty"`
-	Rating      *float64        `json:"rating,omitempty"`
-	ClearRating bool            `json:"clearRating,omitempty"`
-	ShortNote   *string         `json:"shortNote,omitempty"`
-	InsertAfter *InsertAfterDTO `json:"insertAfter,omitempty"`
+	Title          *string         `json:"title,omitempty"`
+	Synopsis       *string         `json:"synopsis,omitempty"`
+	AirDate        *string         `json:"airDate,omitempty"`
+	RuntimeMin     *int            `json:"runtimeMin,omitempty"`
+	Watched        *bool           `json:"watched,omitempty"`
+	Rating         *float64        `json:"rating,omitempty"`
+	ClearRating    bool            `json:"clearRating,omitempty"`
+	ShortNote      *string         `json:"shortNote,omitempty"`
+	InsertAfter    *InsertAfterDTO `json:"insertAfter,omitempty"`
+	FillEmptyOnly  bool            `json:"fillEmptyOnly,omitempty"`
+	ForceOverwrite bool            `json:"forceOverwrite,omitempty"`
 }
 
 func (s *Store) CreateWork(ctx context.Context, in CreateWorkInput) (*WorkDTO, error) {
@@ -254,10 +259,12 @@ func (s *Store) upsertSeasonTx(ctx context.Context, tx *sql.Tx, workID string, i
 	} else if err != nil {
 		return "", err
 	} else {
+		explicitTitle := strings.TrimSpace(in.Title)
 		_, err = tx.ExecContext(ctx, `
-			UPDATE seasons SET title=?, synopsis=CASE WHEN ?<>'' THEN ? ELSE synopsis END,
+			UPDATE seasons SET title=CASE WHEN ?<>'' THEN ? ELSE title END,
+			synopsis=CASE WHEN ?<>'' THEN ? ELSE synopsis END,
 			year=CASE WHEN ?>0 THEN ? ELSE year END, deleted_at=NULL, updated_at=? WHERE id=?`,
-			seaTitle, strings.TrimSpace(in.Synopsis), strings.TrimSpace(in.Synopsis), in.Year, in.Year, now, seasonID,
+			explicitTitle, explicitTitle, strings.TrimSpace(in.Synopsis), strings.TrimSpace(in.Synopsis), in.Year, in.Year, now, seasonID,
 		)
 		if err != nil {
 			return "", err
@@ -318,15 +325,17 @@ func (s *Store) upsertEpisodeTx(ctx context.Context, tx *sql.Tx, workID, seasonI
 	if err != nil {
 		return "", err
 	}
+	explicitEpTitle := strings.TrimSpace(ep.Title)
 	_, err = tx.ExecContext(ctx, `
-		UPDATE episodes SET title=?, synopsis=CASE WHEN ?<>'' THEN ? ELSE synopsis END,
+		UPDATE episodes SET title=CASE WHEN ?<>'' THEN ? ELSE title END,
+		synopsis=CASE WHEN ?<>'' THEN ? ELSE synopsis END,
 		air_date=CASE WHEN ?<>'' THEN ? ELSE air_date END,
 		runtime_min=CASE WHEN ?>0 THEN ? ELSE runtime_min END,
 		insert_after_season=COALESCE(?, insert_after_season),
 		insert_after_episode=COALESCE(?, insert_after_episode),
 		insert_after_label=CASE WHEN ?<>'' THEN ? ELSE insert_after_label END,
 		deleted_at=NULL, updated_at=? WHERE id=?`,
-		title, strings.TrimSpace(ep.Synopsis), strings.TrimSpace(ep.Synopsis),
+		explicitEpTitle, explicitEpTitle, strings.TrimSpace(ep.Synopsis), strings.TrimSpace(ep.Synopsis),
 		strings.TrimSpace(ep.AirDate), strings.TrimSpace(ep.AirDate),
 		ep.RuntimeMin, ep.RuntimeMin, iaS, iaE, iaLabel, iaLabel, now, epID,
 	)
@@ -421,38 +430,40 @@ func (s *Store) PatchWork(ctx context.Context, workID string, in PatchWorkInput)
 		return nil, err
 	}
 
+	protect := in.FillEmptyOnly && !in.ForceOverwrite
+
 	titleChanged := false
-	if in.Title != nil && strings.TrimSpace(*in.Title) != "" {
+	if in.Title != nil && strings.TrimSpace(*in.Title) != "" && (!protect || strings.TrimSpace(title) == "") {
 		title = strings.TrimSpace(*in.Title)
 		titleChanged = true
 	}
-	if in.OriginalTitle != nil {
+	if in.OriginalTitle != nil && (!protect || strings.TrimSpace(origTitle) == "") {
 		origTitle = strings.TrimSpace(*in.OriginalTitle)
 	}
-	if in.SortTitle != nil && strings.TrimSpace(*in.SortTitle) != "" {
+	if in.SortTitle != nil && strings.TrimSpace(*in.SortTitle) != "" && (!protect || strings.TrimSpace(sortTitle) == "") {
 		sortTitle = strings.TrimSpace(*in.SortTitle)
 	} else if titleChanged {
 		sortTitle = ComputeSortTitle(title, origTitle)
 	}
-	if in.Aliases != nil {
+	if in.Aliases != nil && (!protect || len(unmarshalStringSlice(aliasesJSON)) == 0) {
 		aliasesJSON = marshalJSON(nonNilSlice(*in.Aliases))
 	}
-	if in.Year != nil {
+	if in.Year != nil && (!protect || year == 0) {
 		year = *in.Year
 	}
-	if in.Region != nil {
+	if in.Region != nil && (!protect || strings.TrimSpace(region) == "") {
 		region = strings.TrimSpace(*in.Region)
 	}
-	if in.Genres != nil {
+	if in.Genres != nil && (!protect || len(unmarshalStringSlice(genresJSON)) == 0) {
 		genresJSON = marshalJSON(nonNilSlice(*in.Genres))
 	}
-	if in.RuntimeMin != nil {
+	if in.RuntimeMin != nil && (!protect || runtimeMin == 0) {
 		runtimeMin = *in.RuntimeMin
 	}
-	if in.Synopsis != nil {
+	if in.Synopsis != nil && (!protect || strings.TrimSpace(synopsis) == "") {
 		synopsis = strings.TrimSpace(*in.Synopsis)
 	}
-	if in.Status != nil {
+	if in.Status != nil && !protect {
 		st := strings.TrimSpace(*in.Status)
 		if st != "want" && st != "watching" && st != "watched" && st != "dropped" {
 			return nil, ErrBadRequest("INVALID_STATUS", "无效状态")
@@ -466,39 +477,54 @@ func (s *Store) PatchWork(ctx context.Context, workID string, in PatchWorkInput)
 	if rating.Valid {
 		ratingParam = rating.Int64
 	}
-	if in.ClearRating {
+	if in.ClearRating && !protect {
 		ratingParam = nil
-	} else if in.Rating != nil {
+	} else if in.Rating != nil && (!protect || !rating.Valid) {
 		rDB, err := StarsToDB(in.Rating)
 		if err != nil {
 			return nil, err
 		}
 		ratingParam = *rDB
 	}
-	if in.ShortReview != nil {
+	if in.ShortReview != nil && (!protect || strings.TrimSpace(shortReview) == "") {
 		shortReview = strings.TrimSpace(*in.ShortReview)
 	}
-	if in.Tags != nil {
+	if in.Tags != nil && (!protect || len(unmarshalStringSlice(tagsJSON)) == 0) {
 		tagsJSON = marshalJSON(nonNilSlice(*in.Tags))
 	}
 	if in.ExternalIDs != nil {
-		if in.ExternalIDs.TMDB != "" || in.ForceOverwrite {
-			tmdbID = strings.TrimSpace(in.ExternalIDs.TMDB)
-		}
-		if in.ExternalIDs.IMDb != "" || in.ForceOverwrite {
-			imdbID = strings.TrimSpace(in.ExternalIDs.IMDb)
-		}
-		if in.ExternalIDs.Douban != "" || in.ForceOverwrite {
-			doubanID = strings.TrimSpace(in.ExternalIDs.Douban)
-		}
-		if in.ExternalIDs.Bangumi != "" || in.ForceOverwrite {
-			bangumiID = strings.TrimSpace(in.ExternalIDs.Bangumi)
+		if protect {
+			if tmdbID == "" && strings.TrimSpace(in.ExternalIDs.TMDB) != "" {
+				tmdbID = strings.TrimSpace(in.ExternalIDs.TMDB)
+			}
+			if imdbID == "" && strings.TrimSpace(in.ExternalIDs.IMDb) != "" {
+				imdbID = strings.TrimSpace(in.ExternalIDs.IMDb)
+			}
+			if doubanID == "" && strings.TrimSpace(in.ExternalIDs.Douban) != "" {
+				doubanID = strings.TrimSpace(in.ExternalIDs.Douban)
+			}
+			if bangumiID == "" && strings.TrimSpace(in.ExternalIDs.Bangumi) != "" {
+				bangumiID = strings.TrimSpace(in.ExternalIDs.Bangumi)
+			}
+		} else {
+			if in.ExternalIDs.TMDB != "" || in.ForceOverwrite {
+				tmdbID = strings.TrimSpace(in.ExternalIDs.TMDB)
+			}
+			if in.ExternalIDs.IMDb != "" || in.ForceOverwrite {
+				imdbID = strings.TrimSpace(in.ExternalIDs.IMDb)
+			}
+			if in.ExternalIDs.Douban != "" || in.ForceOverwrite {
+				doubanID = strings.TrimSpace(in.ExternalIDs.Douban)
+			}
+			if in.ExternalIDs.Bangumi != "" || in.ForceOverwrite {
+				bangumiID = strings.TrimSpace(in.ExternalIDs.Bangumi)
+			}
 		}
 	}
-	if in.DefaultAudioPref != nil {
+	if in.DefaultAudioPref != nil && (!protect || strings.TrimSpace(defAud) == "") {
 		defAud = strings.TrimSpace(*in.DefaultAudioPref)
 	}
-	if in.DefaultSubPref != nil {
+	if in.DefaultSubPref != nil && (!protect || strings.TrimSpace(defSub) == "") {
 		defSub = strings.TrimSpace(*in.DefaultSubPref)
 	}
 
@@ -519,8 +545,17 @@ func (s *Store) PatchWork(ctx context.Context, workID string, in PatchWorkInput)
 	}
 
 	if in.Credits != nil {
-		if err := s.replaceCreditsTx(ctx, tx, workID, *in.Credits, now); err != nil {
-			return nil, err
+		allowCredits := true
+		if protect {
+			var cnt int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_credits WHERE work_id=?`, workID).Scan(&cnt); err == nil && cnt > 0 {
+				allowCredits = false
+			}
+		}
+		if allowCredits {
+			if err := s.replaceCreditsTx(ctx, tx, workID, *in.Credits, now); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if in.HiddenFromContinue != nil {
@@ -592,38 +627,39 @@ func (s *Store) PatchSeason(ctx context.Context, seasonID string, in PatchSeason
 	if err != nil {
 		return nil, err
 	}
-	if in.Title != nil && strings.TrimSpace(*in.Title) != "" {
+	protect := in.FillEmptyOnly && !in.ForceOverwrite
+	if in.Title != nil && strings.TrimSpace(*in.Title) != "" && (!protect || strings.TrimSpace(title) == "") {
 		title = strings.TrimSpace(*in.Title)
 	}
-	if in.Synopsis != nil {
+	if in.Synopsis != nil && (!protect || strings.TrimSpace(synopsis) == "") {
 		synopsis = strings.TrimSpace(*in.Synopsis)
 	}
-	if in.Year != nil {
+	if in.Year != nil && (!protect || year == 0) {
 		year = *in.Year
 	}
-	if in.Status != nil {
+	if in.Status != nil && !protect {
 		status = strings.TrimSpace(*in.Status)
 	}
 	var ratingParam any
 	if rating.Valid {
 		ratingParam = rating.Int64
 	}
-	if in.ClearRating {
+	if in.ClearRating && !protect {
 		ratingParam = nil
-	} else if in.Rating != nil {
+	} else if in.Rating != nil && (!protect || !rating.Valid) {
 		rDB, err := StarsToDB(in.Rating)
 		if err != nil {
 			return nil, err
 		}
 		ratingParam = *rDB
 	}
-	if in.ShortReview != nil {
+	if in.ShortReview != nil && (!protect || strings.TrimSpace(shortReview) == "") {
 		shortReview = strings.TrimSpace(*in.ShortReview)
 	}
-	if in.DefaultAudioLang != nil {
+	if in.DefaultAudioLang != nil && (!protect || strings.TrimSpace(defAud) == "") {
 		defAud = strings.TrimSpace(*in.DefaultAudioLang)
 	}
-	if in.DefaultSubLang != nil {
+	if in.DefaultSubLang != nil && (!protect || strings.TrimSpace(defSub) == "") {
 		defSub = strings.TrimSpace(*in.DefaultSubLang)
 	}
 	_, err = s.db.ExecContext(ctx, `
@@ -663,19 +699,20 @@ func (s *Store) PatchEpisode(ctx context.Context, episodeID string, in PatchEpis
 		return nil, err
 	}
 
-	if in.Title != nil && strings.TrimSpace(*in.Title) != "" {
+	protect := in.FillEmptyOnly && !in.ForceOverwrite
+	if in.Title != nil && strings.TrimSpace(*in.Title) != "" && (!protect || strings.TrimSpace(title) == "") {
 		title = strings.TrimSpace(*in.Title)
 	}
-	if in.Synopsis != nil {
+	if in.Synopsis != nil && (!protect || strings.TrimSpace(synopsis) == "") {
 		synopsis = strings.TrimSpace(*in.Synopsis)
 	}
-	if in.AirDate != nil {
+	if in.AirDate != nil && (!protect || strings.TrimSpace(airDate) == "") {
 		airDate = strings.TrimSpace(*in.AirDate)
 	}
-	if in.RuntimeMin != nil {
+	if in.RuntimeMin != nil && (!protect || runtimeMin == 0) {
 		runtimeMin = *in.RuntimeMin
 	}
-	if in.Watched != nil {
+	if in.Watched != nil && !protect {
 		if *in.Watched {
 			watched = 1
 			if watchCount < 1 {
@@ -689,16 +726,16 @@ func (s *Store) PatchEpisode(ctx context.Context, episodeID string, in PatchEpis
 	if rating.Valid {
 		ratingParam = rating.Int64
 	}
-	if in.ClearRating {
+	if in.ClearRating && !protect {
 		ratingParam = nil
-	} else if in.Rating != nil {
+	} else if in.Rating != nil && (!protect || !rating.Valid) {
 		rDB, err := StarsToDB(in.Rating)
 		if err != nil {
 			return nil, err
 		}
 		ratingParam = *rDB
 	}
-	if in.ShortNote != nil {
+	if in.ShortNote != nil && (!protect || strings.TrimSpace(shortNote) == "") {
 		shortNote = strings.TrimSpace(*in.ShortNote)
 	}
 	var pIaS, pIaE any
@@ -708,7 +745,7 @@ func (s *Store) PatchEpisode(ctx context.Context, episodeID string, in PatchEpis
 	if iaE.Valid {
 		pIaE = iaE.Int64
 	}
-	if in.InsertAfter != nil {
+	if in.InsertAfter != nil && (!protect || (!iaS.Valid && !iaE.Valid)) {
 		pIaS = in.InsertAfter.Season
 		pIaE = in.InsertAfter.Episode
 		iaLabel = strings.TrimSpace(in.InsertAfter.Label)

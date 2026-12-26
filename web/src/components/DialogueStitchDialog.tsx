@@ -23,6 +23,7 @@ interface DialogueStitchDialogProps {
 export function DialogueStitchDialog({ open, onClose, workTitle, mediaId, frames }: DialogueStitchDialogProps) {
   const { notify, telemetry } = useKino();
   const [busy, setBusy] = useState(false);
+  const canStitch = frames.length >= 2;
 
   const buildPayload = () => {
     const highlightIds = frames.map((f) => f.highlightId).filter((x): x is string => Boolean(x));
@@ -158,15 +159,20 @@ export function DialogueStitchDialog({ open, onClose, workTitle, mediaId, frames
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 10, flexWrap: 'wrap' }}>
-          {telemetry?.curioEnabled && (
-            <button type="button" className="k-btn-glass motion-press" disabled={busy} onClick={handleCurio}>
-              <Send size={13} /> 转存至 Curio
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 12, color: canStitch ? 'var(--k-text-3)' : 'var(--k-gold)' }}>
+            {canStitch ? `已选 ${frames.length} 帧参与拼接` : '至少需要 2 条高光才可拼图'}
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            {telemetry?.curioEnabled && (
+              <button type="button" className="k-btn-glass motion-press" disabled={busy || !canStitch} onClick={handleCurio}>
+                <Send size={13} /> 转存至 Curio
+              </button>
+            )}
+            <button type="button" className="k-btn-ivory motion-press" disabled={busy || !canStitch} onClick={handleDownload}>
+              <Download size={14} /> {busy ? '正在原画合成 PNG…' : '下载高清长图'}
             </button>
-          )}
-          <button type="button" className="k-btn-ivory motion-press" disabled={busy} onClick={handleDownload}>
-            <Download size={14} /> {busy ? '正在原画合成 PNG…' : '下载高清长图'}
-          </button>
+          </div>
         </div>
       </div>
     </WorkbenchDialog>

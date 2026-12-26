@@ -31,13 +31,25 @@ func ErrConflict(code, msg string) error {
 	return &AppError{Status: http.StatusConflict, Code: code, Message: msg}
 }
 
+func ErrForbidden(code, msg string) error {
+	return &AppError{Status: 403, Code: code, Message: msg}
+}
+
+func ErrGone(code, msg string) error {
+	return &AppError{Status: 410, Code: code, Message: msg}
+}
+
+func ErrPayloadTooLarge(code, msg string) error {
+	return &AppError{Status: 413, Code: code, Message: msg}
+}
+
 func NewID(prefix string, byteLen int) string {
 	buf := make([]byte, byteLen)
 	_, _ = rand.Read(buf)
 	return prefix + hex.EncodeToString(buf)
 }
 
-func NowUTC() string    { return time.Now().UTC().Format(time.RFC3339) }
+func NowUTC() string     { return time.Now().UTC().Format(time.RFC3339) }
 func TodayLocal() string { return time.Now().Format("2006-01-02") }
 
 func StarsToDB(stars *float64) (*int, error) {

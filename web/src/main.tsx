@@ -7,6 +7,7 @@ import './styles/shell.css';
 import './styles/views.css';
 import './styles/player.css';
 import { App } from './App';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { KinoStoreProvider } from './core/store';
 
 window.addEventListener('vite:preloadError', () => {
@@ -19,8 +20,10 @@ window.addEventListener('vite:preloadError', () => {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <KinoStoreProvider>
-      <App />
-    </KinoStoreProvider>
+    <ErrorBoundary>
+      <KinoStoreProvider>
+        <App />
+      </KinoStoreProvider>
+    </ErrorBoundary>
   </StrictMode>,
 );

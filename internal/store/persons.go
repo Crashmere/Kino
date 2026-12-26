@@ -28,8 +28,9 @@ func (s *Store) replaceCreditsTx(ctx context.Context, tx *sql.Tx, workID string,
 			role = "主演"
 		}
 		_, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO work_credits(work_id, person_id, role, character, sort_order)
-			VALUES (?,?,?,?,?)`, workID, pid, role, strings.TrimSpace(c.Character), idx)
+			INSERT INTO work_credits(work_id, person_id, role, character, sort_order)
+			VALUES (?,?,?,?,?)
+			ON CONFLICT(work_id, person_id, role, character) DO NOTHING`, workID, pid, role, strings.TrimSpace(c.Character), idx)
 		if err != nil {
 			return err
 		}
@@ -44,11 +45,31 @@ func (s *Store) findOrCreatePersonTx(ctx context.Context, tx *sql.Tx, name, orig
 			return id, nil
 		}
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM persons WHERE LOWER(name)=LOWER(?) OR (original_name<>'' AND LOWER(original_name)=LOWER(?)) LIMIT 1`, name, name).Scan(&id); err == nil {
-		if tmdbID != "" {
-			_, _ = tx.ExecContext(ctx, `UPDATE persons SET tmdb_person_id=CASE WHEN tmdb_person_id='' THEN ? ELSE tmdb_person_id END, updated_at=? WHERE id=?`, tmdbID, now, id)
+	lookupNames := []string{}
+	if name != "" {
+		lookupNames = append(lookupNames, name)
+	}
+	if origName != "" && !strings.EqualFold(origName, name) {
+		lookupNames = append(lookupNames, origName)
+	}
+	for _, candidate := range lookupNames {
+		err := tx.QueryRowContext(ctx, `
+			SELECT id FROM persons
+			WHERE LOWER(name)=LOWER(?)
+			   OR (original_name<>'' AND LOWER(original_name)=LOWER(?))
+			   OR EXISTS (SELECT 1 FROM json_each(aliases_json) WHERE LOWER(value)=LOWER(?))
+			LIMIT 1`, candidate, candidate, candidate).Scan(&id)
+		if err == nil {
+			if tmdbID != "" || origName != "" {
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE persons
+					SET tmdb_person_id=CASE WHEN tmdb_person_id='' AND ?<>'' THEN ? ELSE tmdb_person_id END,
+					    original_name=CASE WHEN original_name='' AND ?<>'' THEN ? ELSE original_name END,
+					    updated_at=?
+					WHERE id=?`, tmdbID, tmdbID, origName, origName, now, id)
+			}
+			return id, nil
 		}
-		return id, nil
 	}
 	id = NewID("per_", 6)
 	_, err := tx.ExecContext(ctx, `
@@ -102,7 +123,6 @@ func (s *Store) GetPerson(ctx context.Context, personID string) (*PersonDTO, err
 		WHERE wc.person_id=? AND w.deleted_at IS NULL`, personID,
 	).Scan(&p.TotalWorks, &p.WatchedWorks)
 
-	// Pick atmospheric backdrop from person's top rated/recent work
 	var bp string
 	_ = s.db.QueryRowContext(ctx, `
 		SELECT w.backdrop_path FROM work_credits wc JOIN works w ON w.id=wc.work_id
@@ -117,24 +137,32 @@ func (s *Store) GetPerson(ctx context.Context, personID string) (*PersonDTO, err
 }
 
 func (s *Store) detectDuplicatePerson(ctx context.Context, p *PersonDTO) *DuplicateCandidateDTO {
+	// Materialize all candidate rows and close the cursor BEFORE running any follow-up query,
+	// because s.db uses SetMaxOpenConns(1) and nested queries on open rows would deadlock.
 	rows, err := s.db.QueryContext(ctx, `SELECT id, name, original_name, aliases_json, tmdb_person_id FROM persons WHERE id <> ?`, p.ID)
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
+	type cand struct {
+		id, name, orig, aliases, tmdb string
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if rows.Scan(&c.id, &c.name, &c.orig, &c.aliases, &c.tmdb) == nil {
+			cands = append(cands, c)
+		}
+	}
+	rows.Close()
 
 	myKeys := personNormKeys(p.Name, p.OriginalName, p.Aliases)
-	for rows.Next() {
-		var oid, oname, oorig, oaliases, otmdb string
-		if rows.Scan(&oid, &oname, &oorig, &oaliases, &otmdb) != nil {
-			continue
-		}
+	for _, c := range cands {
 		matched := false
-		if p.TMDBID != "" && otmdb != "" && p.TMDBID == otmdb {
+		if p.TMDBID != "" && c.tmdb != "" && p.TMDBID == c.tmdb {
 			matched = true
 		}
 		if !matched {
-			oKeys := personNormKeys(oname, oorig, unmarshalStringSlice(oaliases))
+			oKeys := personNormKeys(c.name, c.orig, unmarshalStringSlice(c.aliases))
 			for k := range myKeys {
 				if oKeys[k] {
 					matched = true
@@ -143,10 +171,10 @@ func (s *Store) detectDuplicatePerson(ctx context.Context, p *PersonDTO) *Duplic
 			}
 		}
 		if matched {
-			var titles []string
+			titles := []string{}
 			wRows, _ := s.db.QueryContext(ctx, `
 				SELECT DISTINCT w.title FROM work_credits wc JOIN works w ON w.id=wc.work_id
-				WHERE wc.person_id=? AND w.deleted_at IS NULL ORDER BY w.year DESC`, oid)
+				WHERE wc.person_id=? AND w.deleted_at IS NULL ORDER BY w.year DESC`, c.id)
 			if wRows != nil {
 				for wRows.Next() {
 					var t string
@@ -161,8 +189,8 @@ func (s *Store) detectDuplicatePerson(ctx context.Context, p *PersonDTO) *Duplic
 				sample = sample[:3]
 			}
 			return &DuplicateCandidateDTO{
-				ID:           oid,
-				Name:         oname,
+				ID:           c.id,
+				Name:         c.name,
 				WorkCount:    len(titles),
 				SampleTitles: sample,
 			}
@@ -219,9 +247,9 @@ func (s *Store) MergePerson(ctx context.Context, targetID, sourceID string) (*Pe
 		return nil, err
 	}
 
-	// Collect affected works for FTS refresh
+	// Collect affected works for BOTH source and target so target works gain merged aliases in FTS5
 	var affectedWorks []string
-	if rows, err := tx.QueryContext(ctx, `SELECT DISTINCT work_id FROM work_credits WHERE person_id=?`, sourceID); err == nil {
+	if rows, err := tx.QueryContext(ctx, `SELECT DISTINCT work_id FROM work_credits WHERE person_id IN (?,?)`, sourceID, targetID); err == nil {
 		for rows.Next() {
 			var wid string
 			if rows.Scan(&wid) == nil {
@@ -233,15 +261,23 @@ func (s *Store) MergePerson(ctx context.Context, targetID, sourceID string) (*Pe
 
 	// Migrate credits atomically without violating UNIQUE(work_id, person_id, role, character)
 	if _, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO work_credits(work_id, person_id, role, character, sort_order)
-		SELECT work_id, ?, role, character, sort_order FROM work_credits WHERE person_id=?`, targetID, sourceID); err != nil {
+		INSERT INTO work_credits(work_id, person_id, role, character, sort_order)
+		SELECT work_id, ?, role, character, sort_order FROM work_credits WHERE person_id=?
+		ON CONFLICT(work_id, person_id, role, character) DO NOTHING`, targetID, sourceID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM work_credits WHERE person_id=?`, sourceID); err != nil {
 		return nil, err
 	}
 
-	// Merge aliases & original_name & tmdb_person_id
+	// Promote original_name & tmdb_person_id BEFORE building aliases to avoid duplicating sOrig
+	if tOrig == "" && sOrig != "" {
+		tOrig = sOrig
+	}
+	if tTMDB == "" && sTMDB != "" {
+		tTMDB = sTMDB
+	}
+
 	aliasSet := map[string]bool{}
 	mergedAliases := []string{}
 	addAlias := func(v string) {
@@ -259,12 +295,6 @@ func (s *Store) MergePerson(ctx context.Context, targetID, sourceID string) (*Pe
 	addAlias(sOrig)
 	for _, a := range unmarshalStringSlice(sAliases) {
 		addAlias(a)
-	}
-	if tOrig == "" && sOrig != "" {
-		tOrig = sOrig
-	}
-	if tTMDB == "" && sTMDB != "" {
-		tTMDB = sTMDB
 	}
 
 	if _, err := tx.ExecContext(ctx, `

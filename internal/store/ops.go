@@ -127,20 +127,33 @@ func (s *Store) GetJob(ctx context.Context, id string) (*BackgroundJobDTO, error
 }
 
 func (s *Store) ListJobs(ctx context.Context, kind string, limit int) ([]BackgroundJobDTO, error) {
+	return s.ListJobsFiltered(ctx, kind, "", limit)
+}
+
+func (s *Store) ListJobsFiltered(ctx context.Context, kind, targetID string, limit int) ([]BackgroundJobDTO, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	var rows *sql.Rows
-	var err error
-	if kind != "" {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, kind, target_type, target_id, status, progress_pct, stage_text, error_msg, payload_json, result_json, created_at, updated_at
-			FROM background_jobs WHERE kind=? ORDER BY created_at DESC LIMIT ?`, kind, limit)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, kind, target_type, target_id, status, progress_pct, stage_text, error_msg, payload_json, result_json, created_at, updated_at
-			FROM background_jobs ORDER BY created_at DESC LIMIT ?`, limit)
+	if limit > 500 {
+		limit = 500
 	}
+	where := []string{}
+	args := []any{}
+	if kind != "" {
+		where = append(where, "kind=?")
+		args = append(args, kind)
+	}
+	if targetID != "" {
+		where = append(where, "target_id=?")
+		args = append(args, targetID)
+	}
+	q := `SELECT id, kind, target_type, target_id, status, progress_pct, stage_text, error_msg, payload_json, result_json, created_at, updated_at FROM background_jobs`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY created_at DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -220,13 +233,20 @@ func (s *Store) FinishJob(ctx context.Context, id, status, stage, errMsg, result
 func (s *Store) RetryJob(ctx context.Context, id string) (*BackgroundJobDTO, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := NowUTC()
-	res, err := s.db.ExecContext(ctx, `UPDATE background_jobs SET status='queued', progress_pct=0, stage_text='手动重试排队', error_msg='', updated_at=? WHERE id=?`, now, id)
-	if err != nil {
+	var curStatus string
+	if err := s.db.QueryRowContext(ctx, `SELECT status FROM background_jobs WHERE id=?`, id).Scan(&curStatus); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound("任务不存在")
+		}
 		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, ErrNotFound("任务不存在")
+	if curStatus != "failed" && curStatus != "cancelled" {
+		return nil, ErrConflict("JOB_NOT_RETRYABLE", "仅失败或已取消的任务允许重试（当前状态："+curStatus+"）")
+	}
+	now := NowUTC()
+	_, err := s.db.ExecContext(ctx, `UPDATE background_jobs SET status='queued', progress_pct=0, stage_text='手动重试排队', error_msg='', updated_at=? WHERE id=? AND status IN ('failed','cancelled')`, now, id)
+	if err != nil {
+		return nil, err
 	}
 	return s.GetJob(ctx, id)
 }
@@ -454,14 +474,68 @@ func (s *Store) ListExports(ctx context.Context) ([]ExportTaskDTO, error) {
 	return out, nil
 }
 
-func (s *Store) FindReusableExport(ctx context.Context, mediaFileID string, maxHeight int, maxKbps int) (exportID, absPath, profileLabel string, ok bool) {
+type CreateExportRecord struct {
+	ExportID       string
+	MediaFileID    string
+	ProfileLabel   string
+	TargetHeight   int
+	TargetKbps     int
+	AudioTrackID   string
+	SubMode        string
+	SubtitleID     string
+	PublicReusable bool
+	PayloadJSON    string
+}
+
+func (s *Store) CreateExportWithJob(ctx context.Context, rec CreateExportRecord) (*BackgroundJobDTO, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := NowUTC()
+	jobID := NewID("job_", 6)
+	days := s.GetIntSetting(ctx, "export_retention_days", 7)
+	expAt := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour).Format(time.RFC3339)
+	reusable := 0
+	if rec.PublicReusable {
+		reusable = 1
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO background_jobs(id, kind, target_type, target_id, status, progress_pct, stage_text, payload_json, created_at, updated_at)
+		VALUES (?,'export_mp4','media',?,'queued',0,'排队中',?,?,?)`,
+		jobID, rec.MediaFileID, rec.PayloadJSON, now, now,
+	); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO export_artifacts(
+			id, media_file_id, job_id, profile_label, target_height, target_kbps,
+			audio_track_id, sub_mode, subtitle_id, public_reusable, rel_path, size_bytes,
+			status, expires_at, last_accessed_at, created_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,'encoding',?,?,?)`,
+		rec.ExportID, rec.MediaFileID, jobID, rec.ProfileLabel, rec.TargetHeight, rec.TargetKbps,
+		rec.AudioTrackID, rec.SubMode, rec.SubtitleID, reusable, rec.ExportID+".mp4", expAt, now, now,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetJob(ctx, jobID)
+}
+
+func (s *Store) FindReusableExport(ctx context.Context, mediaFileID, audioTrackID string, maxHeight int, maxKbps int) (exportID, absPath, profileLabel string, ok bool) {
 	var rel string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, rel_path, profile_label FROM export_artifacts
 		WHERE media_file_id=? AND public_reusable=1 AND status='ready' AND expires_at > ?
 		  AND target_height <= ? AND target_kbps <= ?
+		  AND (? = '' OR audio_track_id = ?)
 		ORDER BY target_height DESC, target_kbps DESC LIMIT 1`,
-		mediaFileID, NowUTC(), maxHeight, maxKbps+1200,
+		mediaFileID, NowUTC(), maxHeight, maxKbps+1200, audioTrackID, audioTrackID,
 	).Scan(&exportID, &rel, &profileLabel)
 	if err != nil {
 		return "", "", "", false
@@ -576,28 +650,43 @@ func (s *Store) RestoreTrashItem(ctx context.Context, trashID string) error {
 		if _, err := os.Stat(srcAbs); err != nil {
 			return ErrNotFound("回收站物理视频文件缺失，无法还原")
 		}
+
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		var epID string
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(episode_id,'') FROM media_files WHERE id=?`, entityID).Scan(&epID)
+		if _, err := tx.ExecContext(ctx, `UPDATE media_files SET status='active', rel_path=?, updated_at=? WHERE id=?`, origRel, now, entityID); err != nil {
+			return ErrConflict("MEDIA_SLOT_OCCUPIED", "目标作品/单集已绑定其他视频原件或存在同哈希原件，请先释放后再还原")
+		}
+		if epID == "" {
+			_, _ = tx.ExecContext(ctx, `UPDATE media_subtitles SET media_file_id=? WHERE work_id=? AND episode_id IS NULL AND source='external' AND media_file_id IS NULL`, entityID, workID)
+		} else {
+			_, _ = tx.ExecContext(ctx, `UPDATE media_subtitles SET media_file_id=? WHERE work_id=? AND episode_id=? AND source='external' AND media_file_id IS NULL`, entityID, workID, epID)
+		}
+		var wasDeleted sql.NullString
+		_ = tx.QueryRowContext(ctx, `SELECT deleted_at FROM works WHERE id=?`, workID).Scan(&wasDeleted)
+		if wasDeleted.Valid {
+			_, _ = tx.ExecContext(ctx, `UPDATE works SET deleted_at=NULL, updated_at=? WHERE id=?`, now, workID)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM trash_items WHERE entity_type='work' AND entity_id=?`, workID)
+			_ = s.rebuildWorkFTSTx(ctx, tx, workID)
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM trash_items WHERE id=?`, trashID)
+
 		if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
 			return err
 		}
 		if err := os.Rename(srcAbs, dstAbs); err != nil {
 			return fmt.Errorf("restore media file: %w", err)
 		}
-		_ = os.Remove(filepath.Dir(srcAbs))
-
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE media_files SET status='active', rel_path=?, updated_at=? WHERE id=?`, origRel, now, entityID); err != nil {
-			tx.Rollback()
-			return ErrConflict("MEDIA_SLOT_OCCUPIED", "目标作品/单集已绑定其他视频原件，请先释放或替换后再还原")
-		}
-		_, _ = tx.ExecContext(ctx, `UPDATE works SET deleted_at=NULL, updated_at=? WHERE id=?`, now, workID)
-		_, _ = tx.ExecContext(ctx, `DELETE FROM trash_items WHERE id=?`, trashID)
 		if err := tx.Commit(); err != nil {
+			_ = os.Rename(dstAbs, srcAbs)
 			return err
 		}
-		// Re-queue preprocess to restore sprites & embedded subtitles
+		_ = os.Remove(filepath.Dir(srcAbs))
 		_, _ = s.db.ExecContext(ctx, `
 			INSERT INTO background_jobs(id, kind, target_type, target_id, status, progress_pct, stage_text, payload_json, created_at, updated_at)
 			VALUES (?,'preprocess','media',?,'queued',0,'还原后重新预处理',?,?,?)`,
@@ -608,6 +697,7 @@ func (s *Store) RestoreTrashItem(ctx context.Context, trashID string) error {
 		if err != nil {
 			return err
 		}
+		defer tx.Rollback()
 		_, _ = tx.ExecContext(ctx, `UPDATE works SET deleted_at=NULL, updated_at=? WHERE id=?`, now, entityID)
 		_, _ = tx.ExecContext(ctx, `DELETE FROM trash_items WHERE id=?`, trashID)
 		_ = s.rebuildWorkFTSTx(ctx, tx, entityID)
@@ -617,8 +707,10 @@ func (s *Store) RestoreTrashItem(ctx context.Context, trashID string) error {
 		if err != nil {
 			return err
 		}
+		defer tx.Rollback()
 		_, _ = tx.ExecContext(ctx, `UPDATE highlights SET deleted_at=NULL, updated_at=? WHERE id=?`, now, entityID)
 		_, _ = tx.ExecContext(ctx, `DELETE FROM trash_items WHERE id=?`, trashID)
+		_ = s.rebuildHighlightFTSByIDTx(ctx, tx, entityID)
 		return tx.Commit()
 	default:
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM trash_items WHERE id=?`, trashID)
@@ -668,6 +760,8 @@ func (s *Store) EmptyTrash(ctx context.Context, expiredOnly bool) (int64, int, e
 		case "media_release":
 			_, _ = tx.ExecContext(ctx, `DELETE FROM media_files WHERE id=? AND status='trashed'`, r.eID)
 		case "work":
+			_, _ = tx.ExecContext(ctx, `DELETE FROM highlights_fts WHERE work_id=?`, r.eID)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM works_fts WHERE work_id=?`, r.eID)
 			_, _ = tx.ExecContext(ctx, `DELETE FROM works WHERE id=? AND deleted_at IS NOT NULL`, r.eID)
 		case "highlight":
 			var rawP, burnP string
@@ -678,10 +772,19 @@ func (s *Store) EmptyTrash(ctx context.Context, expiredOnly bool) (int64, int, e
 			if burnP != "" {
 				_ = os.Remove(filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(burnP)))
 			}
+			_, _ = tx.ExecContext(ctx, `DELETE FROM highlights_fts WHERE highlight_id=?`, r.eID)
 			_, _ = tx.ExecContext(ctx, `DELETE FROM highlights WHERE id=? AND deleted_at IS NOT NULL`, r.eID)
 		}
 		_, _ = tx.ExecContext(ctx, `DELETE FROM trash_items WHERE id=?`, r.id)
-		_ = tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return freed, 0, err
+		}
+		if r.eType == "work" {
+			_ = os.RemoveAll(filepath.Join(s.cfg.ArtworkDir(), r.eID))
+			_ = os.RemoveAll(filepath.Join(s.cfg.SubtitlesDir(), r.eID))
+			_ = os.RemoveAll(filepath.Join(s.cfg.FontsDir(), "works", r.eID))
+			_ = os.RemoveAll(filepath.Join(s.cfg.HighlightsDir(), r.eID))
+		}
 		freed += r.size
 	}
 	return freed, len(list), nil
@@ -701,7 +804,7 @@ func (s *Store) GetSystemTelemetry(ctx context.Context, gateway string, liveUsed
 
 	var totalWorks, mediaWorks int
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM works WHERE deleted_at IS NULL`).Scan(&totalWorks)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT work_id) FROM media_files WHERE status='active'`).Scan(&mediaWorks)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT m.work_id) FROM media_files m JOIN works w ON w.id=m.work_id AND w.deleted_at IS NULL WHERE m.status='active'`).Scan(&mediaWorks)
 	tel.MediaWorkCount = mediaWorks
 	tel.ArchiveWorkCount = totalWorks - mediaWorks
 	if tel.ArchiveWorkCount < 0 {

@@ -18,9 +18,9 @@ type GPUManager struct {
 }
 
 type liveSlot struct {
-	id        string
-	lastSeen  time.Time
-	cancelFn  func()
+	id       string
+	lastSeen time.Time
+	cancelFn func()
 }
 
 func NewGPUManager(liveMax int) *GPUManager {
@@ -35,6 +35,18 @@ func NewGPUManager(liveMax int) *GPUManager {
 	}
 }
 
+func (g *GPUManager) SetLiveMax(n int) {
+	if n < 1 {
+		n = 1
+	}
+	if n > 8 {
+		n = 8
+	}
+	g.mu.Lock()
+	g.liveMax = n
+	g.mu.Unlock()
+}
+
 func (g *GPUManager) AcquireLive(sessionID string, onEvict func()) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -45,7 +57,6 @@ func (g *GPUManager) AcquireLive(sessionID string, onEvict func()) {
 		g.liveSlots[sessionID] = s
 		return
 	}
-	// Evict oldest-idle live session when at capacity
 	for len(g.liveSlots) >= g.liveMax {
 		var oldestID string
 		var oldestTime time.Time
@@ -117,6 +128,10 @@ func (g *GPUManager) ReleaseBackground() {
 		g.bgUsed--
 	}
 	g.mu.Unlock()
+	select {
+	case g.yieldNotify <- struct{}{}:
+	default:
+	}
 }
 
 func (g *GPUManager) Telemetry() (liveUsed, liveMax, bgUsed, bgMax int) {

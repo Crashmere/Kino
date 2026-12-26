@@ -1,16 +1,18 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/Crashmere/Kino/internal/config"
 	"github.com/Crashmere/Kino/internal/integrate"
 	"github.com/Crashmere/Kino/internal/media"
 	"github.com/Crashmere/Kino/internal/store"
@@ -109,9 +111,15 @@ func (s *Server) apiFrameStrip(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiServeFrameStripFile(w http.ResponseWriter, r *http.Request) {
 	mediaID := r.PathValue("mediaId")
-	file := filepath.Base(r.PathValue("file"))
+	rawFile := r.PathValue("file")
+	file := filepath.Base(rawFile)
+	if !config.IsSafeID(mediaID) || rawFile == "" || rawFile != file || file == "." || file == ".." {
+		http.NotFound(w, r)
+		return
+	}
 	abs := filepath.Join(s.cfg.TmpDir(), "strip_"+mediaID, file)
-	if _, err := os.Stat(abs); err != nil {
+	fi, err := os.Stat(abs)
+	if err != nil || fi.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
@@ -148,6 +156,14 @@ func (s *Server) apiCreateHighlight(w http.ResponseWriter, r *http.Request) {
 		handleErr(w, err)
 		return
 	}
+	if !config.IsSafeID(in.WorkID) {
+		handleErr(w, store.ErrBadRequest("INVALID_WORK_ID", "无效的 workId"))
+		return
+	}
+	if in.EpisodeID != "" && !config.IsSafeID(in.EpisodeID) {
+		handleErr(w, store.ErrBadRequest("INVALID_EPISODE_ID", "无效的 episodeId"))
+		return
+	}
 	tsMs := in.TimestampMs
 	if tsMs <= 0 && in.TimestampSec > 0 {
 		tsMs = int64(in.TimestampSec * 1000)
@@ -158,7 +174,7 @@ func (s *Server) apiCreateHighlight(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawRel := filepath.ToSlash(filepath.Join(in.WorkID, store.NewID("still_", 6)+".jpg"))
+	rawRel := filepath.ToSlash(filepath.Join(rec.WorkID, store.NewID("still_", 6)+".jpg"))
 	rawAbs := filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(rawRel))
 	if err := media.ExtractStill(r.Context(), rec.AbsPath, rec.HDRType, tsMs, rawAbs, 0); err != nil {
 		handleErr(w, err)
@@ -166,16 +182,19 @@ func (s *Server) apiCreateHighlight(w http.ResponseWriter, r *http.Request) {
 	}
 
 	burnedRel := ""
+	burnFlag := in.BurnSubtitle
 	if in.BurnSubtitle && (strings.TrimSpace(in.QuoteZh) != "" || strings.TrimSpace(in.QuoteEn) != "") {
-		burnedRel = filepath.ToSlash(filepath.Join(in.WorkID, store.NewID("still_sub_", 6)+".jpg"))
+		burnedRel = filepath.ToSlash(filepath.Join(rec.WorkID, store.NewID("still_sub_", 6)+".jpg"))
 		burnedAbs := filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(burnedRel))
-		if err := media.BurnSubtitleOnStill(r.Context(), rawAbs, burnedAbs, in.QuoteZh, in.QuoteEn, s.cfg.FontsDir()); err != nil {
+		if err := media.BurnSubtitleOnStill(r.Context(), rawAbs, burnedAbs, in.QuoteZh, in.QuoteEn, s.cfg.FontsDir(), rec.WorkID); err != nil {
+			log.Printf("[kino/highlights] burn subtitle failed for work=%s: %v", rec.WorkID, err)
 			burnedRel = ""
+			burnFlag = false
 		}
 	}
 
 	hl, err := s.store.CreateHighlight(r.Context(), store.CreateHighlightInput{
-		WorkID:          in.WorkID,
+		WorkID:          rec.WorkID,
 		EpisodeID:       in.EpisodeID,
 		EpisodeLabel:    in.EpisodeLabel,
 		TimestampMs:     tsMs,
@@ -186,9 +205,13 @@ func (s *Server) apiCreateHighlight(w http.ResponseWriter, r *http.Request) {
 		Note:            in.Note,
 		Tags:            in.Tags,
 		Starred:         in.Starred,
-		BurnSubtitle:    in.BurnSubtitle,
+		BurnSubtitle:    burnFlag,
 	})
 	if err != nil {
+		_ = os.Remove(rawAbs)
+		if burnedRel != "" {
+			_ = os.Remove(filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(burnedRel)))
+		}
 		handleErr(w, err)
 		return
 	}
@@ -208,7 +231,8 @@ func (s *Server) apiServeHighlightImage(w http.ResponseWriter, r *http.Request) 
 		chosen = burnedRel
 	}
 	abs := filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(chosen))
-	if _, err := os.Stat(abs); err != nil {
+	fi, err := os.Stat(abs)
+	if err != nil || fi.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
@@ -248,18 +272,26 @@ func (s *Server) apiPatchHighlight(w http.ResponseWriter, r *http.Request) {
 	if in.QuoteEn != nil {
 		en = *in.QuoteEn
 	}
-	if wantBurn && (burnedRel == "" || in.QuoteZh != nil || in.QuoteEn != nil) {
+	if wantBurn && (strings.TrimSpace(zh) != "" || strings.TrimSpace(en) != "") && (burnedRel == "" || in.QuoteZh != nil || in.QuoteEn != nil) {
 		bRel := filepath.ToSlash(filepath.Join(cur.WorkID, store.NewID("still_sub_", 6)+".jpg"))
 		rawAbs := filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(rawRel))
 		bAbs := filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(bRel))
-		if err := media.BurnSubtitleOnStill(r.Context(), rawAbs, bAbs, zh, en, s.cfg.FontsDir()); err == nil {
-			newBurned = &bRel
+		if err := media.BurnSubtitleOnStill(r.Context(), rawAbs, bAbs, zh, en, s.cfg.FontsDir(), cur.WorkID); err != nil {
+			handleErr(w, fmt.Errorf("字幕烧录失败: %w", err))
+			return
 		}
+		newBurned = &bRel
 	}
 	hl, err := s.store.UpdateHighlight(r.Context(), id, in.Note, in.QuoteZh, in.QuoteEn, in.Tags, in.Starred, in.BurnSubtitle, newBurned)
 	if err != nil {
+		if newBurned != nil {
+			_ = os.Remove(filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(*newBurned)))
+		}
 		handleErr(w, err)
 		return
+	}
+	if newBurned != nil && burnedRel != "" && burnedRel != *newBurned {
+		_ = os.Remove(filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(burnedRel)))
 	}
 	writeJSON(w, http.StatusOK, hl)
 }
@@ -295,6 +327,7 @@ func (s *Server) apiStitchDialogue(w http.ResponseWriter, r *http.Request) {
 
 	var items []media.StitchItem
 	title := in.WorkTitle
+	workID := ""
 	if len(in.HighlightIDs) >= 2 {
 		if len(in.HighlightIDs) > 12 {
 			in.HighlightIDs = in.HighlightIDs[:12]
@@ -306,6 +339,9 @@ func (s *Server) apiStitchDialogue(w http.ResponseWriter, r *http.Request) {
 			}
 			if title == "" {
 				title = hl.WorkTitle
+			}
+			if workID == "" {
+				workID = hl.WorkID
 			}
 			items = append(items, media.StitchItem{
 				RawImagePath: filepath.Join(s.cfg.HighlightsDir(), filepath.FromSlash(rawRel)),
@@ -322,6 +358,7 @@ func (s *Server) apiStitchDialogue(w http.ResponseWriter, r *http.Request) {
 			handleErr(w, err)
 			return
 		}
+		workID = rec.WorkID
 		for i, line := range in.Lines {
 			rawPath := filepath.Join(workDir, fmt.Sprintf("raw_%d.jpg", i))
 			if err := media.ExtractStill(r.Context(), rec.AbsPath, rec.HDRType, int64(line.Sec*1000), rawPath, 1920); err != nil {
@@ -342,7 +379,7 @@ func (s *Server) apiStitchDialogue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	outPNG := filepath.Join(workDir, "dialogue_strip.png")
-	if err := media.StitchDialogueStrip(r.Context(), items, outPNG, workDir, s.cfg.FontsDir()); err != nil {
+	if err := media.StitchDialogueStrip(r.Context(), items, outPNG, workDir, s.cfg.FontsDir(), workID); err != nil {
 		handleErr(w, err)
 		return
 	}
@@ -355,7 +392,7 @@ func (s *Server) apiStitchDialogue(w http.ResponseWriter, r *http.Request) {
 
 	safe := media.SanitizeFilename(title + "_dialogue_strip.png")
 	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safe))
+	setAttachmentDisposition(w, safe)
 	http.ServeFile(w, r, outPNG)
 }
 
@@ -376,17 +413,20 @@ func (s *Server) apiPushHighlightCurio(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiExportWorkMarkdown(w http.ResponseWriter, r *http.Request) {
 	workID := r.PathValue("id")
-	var title string
-	_ = s.store.DB().QueryRowContext(r.Context(), `SELECT title FROM works WHERE id=?`, workID).Scan(&title)
+	var buf bytes.Buffer
+	title, err := integrate.WriteWorkMarkdownZIP(r.Context(), s.store, workID, &buf)
+	if err != nil {
+		handleErr(w, err)
+		return
+	}
 	if title == "" {
 		title = workID
 	}
 	safe := media.SanitizeFilename(title + "_kino_notes.zip")
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safe))
-	if _, err := integrate.WriteWorkMarkdownZIP(r.Context(), s.store, workID, w); err != nil {
-		handleErr(w, err)
-	}
+	setAttachmentDisposition(w, safe)
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) apiPushWorkYuyan(w http.ResponseWriter, r *http.Request) {
@@ -578,7 +618,6 @@ func (s *Server) extServeSub(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// Ensure requested subtitle belongs to the same work/media as the token
 	rec, err := s.store.GetMediaRecord(r.Context(), mediaID)
 	if err != nil || sub.WorkID != rec.WorkID {
 		http.Error(w, "forbidden subtitle scope", http.StatusForbidden)
@@ -604,7 +643,7 @@ func (s *Server) extServeM3U(w http.ResponseWriter, r *http.Request) {
 	mediaURL := fmt.Sprintf("%s/ext/v1/%s/media", base, tok)
 	m3u := fmt.Sprintf("#EXTM3U\n#EXTINF:-1,%s\n%s\n", rec.OrigFilename, mediaURL)
 	w.Header().Set("Content-Type", "audio/x-mpegurl; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.m3u"`, media.SanitizeFilename(rec.OrigFilename)))
+	setAttachmentDisposition(w, media.SanitizeFilename(rec.OrigFilename)+".m3u")
 	_, _ = w.Write([]byte(m3u))
 }
 
@@ -662,6 +701,19 @@ func (s *Server) apiCreateExport(w http.ResponseWriter, r *http.Request) {
 	if subMode != "none" && subMode != "soft" && subMode != "burn" {
 		subMode = "soft"
 	}
+
+	if in.SubtitleID != "" && subMode != "none" {
+		subRec, sErr := s.store.GetSubtitleRecord(r.Context(), in.SubtitleID)
+		if sErr != nil {
+			handleErr(w, sErr)
+			return
+		}
+		if subMode == "soft" && (subRec.Format == "PGS" || subRec.Format == "VOBSUB") {
+			handleErr(w, store.ErrBadRequest("UNSUPPORTED_SUB_MODE", fmt.Sprintf("MP4 软字幕不支持图形字幕 (%s)，请改用硬烧字幕或选择文本字幕", subRec.Format)))
+			return
+		}
+	}
+
 	subLabel := "无字幕"
 	if subMode == "soft" {
 		subLabel = "软字幕"
@@ -686,32 +738,25 @@ func (s *Server) apiCreateExport(w http.ResponseWriter, r *http.Request) {
 		SubtitleID:   in.SubtitleID,
 	}
 	payloadBytes, _ := json.Marshal(params)
-	job, err := s.store.EnqueueJob(r.Context(), "export_mp4", "media", rec.ID, string(payloadBytes))
-	if err != nil {
-		handleErr(w, err)
-		return
-	}
+	reusable := subMode != "burn"
 
-	now := store.NowUTC()
-	days := s.store.GetIntSetting(r.Context(), "export_retention_days", 7)
-	expAt := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour).Format(time.RFC3339)
-	reusable := 1
-	if subMode == "burn" {
-		reusable = 0
-	}
-	_, err = s.store.DB().ExecContext(r.Context(), `
-		INSERT INTO export_artifacts(
-			id, media_file_id, job_id, profile_label, target_height, target_kbps,
-			audio_track_id, sub_mode, subtitle_id, public_reusable, rel_path, size_bytes,
-			status, expires_at, last_accessed_at, created_at
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,'encoding',?,?,?)`,
-		expID, rec.ID, job.ID, profileLabel, height, kbps, in.AudioTrackID, subMode, in.SubtitleID, reusable, expID+".mp4", expAt, now, now,
-	)
+	job, err := s.store.CreateExportWithJob(r.Context(), store.CreateExportRecord{
+		ExportID:       expID,
+		MediaFileID:    rec.ID,
+		ProfileLabel:   profileLabel,
+		TargetHeight:   height,
+		TargetKbps:     kbps,
+		AudioTrackID:   in.AudioTrackID,
+		SubMode:        subMode,
+		SubtitleID:     in.SubtitleID,
+		PublicReusable: reusable,
+		PayloadJSON:    string(payloadBytes),
+	})
 	if err != nil {
 		handleErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"exportId": expID, "jobId": job.ID, "profile": profileLabel, "publicReusable": reusable == 1})
+	writeJSON(w, http.StatusAccepted, map[string]any{"exportId": expID, "jobId": job.ID, "profile": profileLabel, "publicReusable": reusable})
 }
 
 func (s *Server) apiDownloadExport(w http.ResponseWriter, r *http.Request) {
@@ -721,7 +766,7 @@ func (s *Server) apiDownloadExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "video/mp4")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
+	setAttachmentDisposition(w, fname)
 	http.ServeFile(w, r, abs)
 }
 
@@ -757,7 +802,14 @@ func (s *Server) apiDeleteExport(w http.ResponseWriter, r *http.Request) {
 // --- Jobs, SHA-256 Audit, Trash, Telemetry, Settings ---
 
 func (s *Server) apiListJobs(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.ListJobs(r.Context(), r.URL.Query().Get("kind"), 50)
+	q := r.URL.Query()
+	limit := 50
+	if lRaw := q.Get("limit"); lRaw != "" {
+		if parsed, err := strconv.Atoi(lRaw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	list, err := s.store.ListJobsFiltered(r.Context(), q.Get("kind"), q.Get("targetId"), limit)
 	if err != nil {
 		handleErr(w, err)
 		return
@@ -850,6 +902,20 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.store.GetAllSettings(r.Context()))
 }
 
+func parseSettingInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int(x), true
+	case int:
+		return x, true
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(x))
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
 func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 	var in map[string]any
 	if err := decodeJSON(r, &in); err != nil {
@@ -857,7 +923,95 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, v := range in {
-		_ = s.store.SetSetting(r.Context(), k, v)
+		switch k {
+		case "gpu_live_slots":
+			n, ok := parseSettingInt(v)
+			if !ok || n < 1 || n > 8 {
+				handleErr(w, store.ErrBadRequest("INVALID_SETTING", "gpu_live_slots 必须为 1..8 的整数"))
+				return
+			}
+			if err := s.store.SetSetting(r.Context(), k, n); err != nil {
+				handleErr(w, err)
+				return
+			}
+			s.gpu.SetLiveMax(n)
+		case "trash_retention_days":
+			n, ok := parseSettingInt(v)
+			if !ok || n < 1 || n > 365 {
+				handleErr(w, store.ErrBadRequest("INVALID_SETTING", "trash_retention_days 必须为 1..365 的整数"))
+				return
+			}
+			if err := s.store.SetSetting(r.Context(), k, n); err != nil {
+				handleErr(w, err)
+				return
+			}
+		case "export_retention_days":
+			n, ok := parseSettingInt(v)
+			if !ok || n < 1 || n > 90 {
+				handleErr(w, store.ErrBadRequest("INVALID_SETTING", "export_retention_days 必须为 1..90 的整数"))
+				return
+			}
+			if err := s.store.SetSetting(r.Context(), k, n); err != nil {
+				handleErr(w, err)
+				return
+			}
+		case "export_cache_quota_gb":
+			n, ok := parseSettingInt(v)
+			if !ok || n < 1 || n > 2000 {
+				handleErr(w, store.ErrBadRequest("INVALID_SETTING", "export_cache_quota_gb 必须为 1..2000 的整数"))
+				return
+			}
+			if err := s.store.SetSetting(r.Context(), k, n); err != nil {
+				handleErr(w, err)
+				return
+			}
+		case "completion_threshold_pct":
+			n, ok := parseSettingInt(v)
+			if !ok || n < 50 || n > 100 {
+				handleErr(w, store.ErrBadRequest("INVALID_SETTING", "completion_threshold_pct 必须为 50..100 的整数"))
+				return
+			}
+			if err := s.store.SetSetting(r.Context(), k, n); err != nil {
+				handleErr(w, err)
+				return
+			}
+		case "external_token_hours":
+			n, ok := parseSettingInt(v)
+			if !ok || n < 1 || n > 168 {
+				handleErr(w, store.ErrBadRequest("INVALID_SETTING", "external_token_hours 必须为 1..168 的整数"))
+				return
+			}
+			if err := s.store.SetSetting(r.Context(), k, n); err != nil {
+				handleErr(w, err)
+				return
+			}
+		case "public_max_quality":
+			str, ok := v.(string)
+			if !ok {
+				handleErr(w, store.ErrBadRequest("INVALID_SETTING", "public_max_quality 必须为字符串"))
+				return
+			}
+			valid := false
+			for _, qp := range media.QualityProfiles {
+				if qp.ID == str {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				handleErr(w, store.ErrBadRequest("INVALID_SETTING", "无效的 public_max_quality 清晰度档位"))
+				return
+			}
+			if err := s.store.SetSetting(r.Context(), k, str); err != nil {
+				handleErr(w, err)
+				return
+			}
+		default:
+			if err := s.store.SetSetting(r.Context(), k, v); err != nil {
+				handleErr(w, err)
+				return
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, s.store.GetAllSettings(r.Context()))
 }

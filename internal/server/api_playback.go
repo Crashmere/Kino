@@ -1,13 +1,15 @@
 package server
 
 import (
-	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Crashmere/Kino/internal/config"
 	"github.com/Crashmere/Kino/internal/media"
 	"github.com/Crashmere/Kino/internal/store"
 )
@@ -75,22 +77,35 @@ func (s *Server) apiSessionClose(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiServeHLS(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("sid")
-	file := filepath.Base(r.PathValue("file"))
+	rawFile := r.PathValue("file")
+	file := filepath.Base(rawFile)
+	if !config.IsSafeID(sid) || rawFile == "" || rawFile != file || file == "." || file == ".." {
+		http.NotFound(w, r)
+		return
+	}
 	sess := s.hls.GetSession(sid)
 	if sess == nil {
 		http.NotFound(w, r)
 		return
 	}
 	abs := filepath.Join(sess.Dir, file)
-	// Wait briefly if segment/playlist is still being flushed by FFmpeg
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		if info, err := os.Stat(abs); err == nil && info.Size() > 0 {
+		if sess.IsClosed() {
+			http.NotFound(w, r)
+			return
+		}
+		if info, err := os.Stat(abs); err == nil && !info.IsDir() && info.Size() > 0 {
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	if _, err := os.Stat(abs); err != nil {
+	fi, err := os.Stat(abs)
+	if err != nil || fi.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
@@ -126,7 +141,7 @@ func (s *Server) apiDirectStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("download") == "1" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, rec.OrigFilename))
+		setAttachmentDisposition(w, rec.OrigFilename)
 	}
 	setVideoContentType(w, rec.OrigFilename)
 	http.ServeContent(w, r, rec.OrigFilename, fi.ModTime(), f)
@@ -177,7 +192,13 @@ func (s *Server) apiServeSubtitle(w http.ResponseWriter, r *http.Request) {
 
 	if strings.EqualFold(r.URL.Query().Get("format"), "vtt") {
 		cues := media.ParseCues(raw, sub.Format)
-		vtt := media.ToWebVTT(cues, float64(sub.OffsetMs)/1000.0)
+		hlsBaseOffset := 0.0
+		if rawOff := strings.TrimSpace(r.URL.Query().Get("offsetSec")); rawOff != "" {
+			if parsed, pErr := strconv.ParseFloat(rawOff, 64); pErr == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+				hlsBaseOffset = parsed
+			}
+		}
+		vtt := media.ToWebVTT(cues, float64(sub.OffsetMs)/1000.0-hlsBaseOffset)
 		w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write([]byte(vtt))
@@ -230,7 +251,7 @@ func (s *Server) apiPatchSubtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	offsetMs := in.OffsetMs
 	if offsetMs == nil && in.OffsetSec != nil {
-		ms := int64(*in.OffsetSec * 1000)
+		ms := int64(math.Round(*in.OffsetSec * 1000.0))
 		offsetMs = &ms
 	}
 	sub, err := s.store.PatchSubtitle(r.Context(), r.PathValue("subId"), offsetMs, in.Label, in.IsDefault)
@@ -256,9 +277,15 @@ func (s *Server) apiDeleteSubtitle(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiServeSprite(w http.ResponseWriter, r *http.Request) {
 	mediaID := r.PathValue("mediaId")
-	file := filepath.Base(r.PathValue("file"))
+	rawFile := r.PathValue("file")
+	file := filepath.Base(rawFile)
+	if !config.IsSafeID(mediaID) || rawFile == "" || rawFile != file || file == "." || file == ".." {
+		http.NotFound(w, r)
+		return
+	}
 	abs := filepath.Join(s.cfg.SpritesDir(), mediaID, file)
-	if _, err := os.Stat(abs); err != nil {
+	fi, err := os.Stat(abs)
+	if err != nil || fi.IsDir() {
 		http.NotFound(w, r)
 		return
 	}

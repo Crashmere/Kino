@@ -52,15 +52,15 @@ export function CommandPalette() {
   }, [commandOpen, query]);
 
   const hitWorks = useMemo(
-    () => (remoteResult ? remoteResult.works.slice(0, 6) : works.slice(0, 5)),
+    () => (remoteResult ? (remoteResult.works ?? []).slice(0, 6) : works.slice(0, 5)),
     [remoteResult, works],
   );
   const hitPersons = useMemo(
-    () => (remoteResult ? remoteResult.persons.slice(0, 4) : persons.slice(0, 3)),
+    () => (remoteResult ? (remoteResult.persons ?? []).slice(0, 4) : persons.slice(0, 3)),
     [remoteResult, persons],
   );
   const hitHighlights = useMemo(
-    () => (remoteResult ? remoteResult.highlights.slice(0, 4) : highlights.slice(0, 3)),
+    () => (remoteResult ? (remoteResult.highlights ?? []).slice(0, 4) : highlights.slice(0, 3)),
     [remoteResult, highlights],
   );
 
@@ -92,6 +92,7 @@ export function CommandPalette() {
   }, [query]);
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (flatActions.length === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -99,7 +100,7 @@ export function CommandPalette() {
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setActiveIdx((i) => (i - 1 + flatActions.length) % flatActions.length);
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
       e.preventDefault();
       flatActions[activeIdx]?.();
     }

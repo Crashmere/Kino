@@ -101,7 +101,7 @@ export function HomeView() {
     return <div className="kino-container" style={{ paddingTop: 120, color: 'var(--k-text-3)', fontSize: 13 }}>正在载入放映厅…</div>;
   }
 
-  const heroDirector = hero.credits.find((c) => c.role === '导演');
+  const heroDirector = (hero.credits ?? []).find((c) => c.role === '导演');
   const heroRuntimeSec = Math.max(60, (hero.media?.durationSec || hero.runtimeMin * 60 || 7200));
   const heroRemainMin =
     hero.activeProgressSec > 0
@@ -185,7 +185,7 @@ export function HomeView() {
                     navigate({
                       page: 'player',
                       id: hero.id,
-                      episodeId: hero.activeEpisodeId,
+                      episodeId: hero.kind === 'series' ? hero.activeEpisodeId || undefined : undefined,
                       startSec: hero.activeProgressSec,
                     })
                   }
@@ -318,7 +318,7 @@ export function HomeView() {
                         navigate({
                           page: 'player',
                           id: w.id,
-                          episodeId: w.activeEpisodeId,
+                          episodeId: w.kind === 'series' ? w.activeEpisodeId || undefined : undefined,
                           startSec: w.activeProgressSec,
                         })
                       }

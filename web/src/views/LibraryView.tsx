@@ -425,7 +425,7 @@ export function LibraryView() {
               <tbody>
                 {filtered.map((w) => {
                   const checked = selectedIds.includes(w.id);
-                  const dir = w.credits.find((c) => c.role === '导演');
+                  const dir = (w.credits ?? []).find((c) => c.role === '导演');
                   const gb = w.totalSizeGB || w.media?.fileSizeGB || 0;
                   return (
                     <tr key={w.id} className={checked ? 'is-selected' : ''} onClick={() => toggleSelect(w.id)}>
@@ -461,11 +461,11 @@ export function LibraryView() {
                         </span>
                       </td>
                       <td style={{ color: w.hasMedia && !w.hasZhSub ? 'var(--k-danger)' : 'var(--k-text-2)' }}>
-                        {!w.hasMedia ? '—' : w.hasZhSub ? `${w.media?.subtitles[0]?.format ?? 'UTF-8'} 中字` : '缺中字'}
+                        {!w.hasMedia ? '—' : w.hasZhSub ? `${w.media?.subtitles?.[0]?.format ?? 'UTF-8'} 中字` : '缺中字'}
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                          {w.tags.slice(0, 2).map((t) => (
+                          {(w.tags ?? []).slice(0, 2).map((t) => (
                             <span key={t} style={{ padding: '2px 7px', borderRadius: 5, background: 'var(--k-surface-2)', fontSize: 11.5, color: 'var(--k-text-2)' }}>
                               {t}
                             </span>

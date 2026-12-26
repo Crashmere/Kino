@@ -37,8 +37,8 @@ func (s *Store) ListHighlights(ctx context.Context, query, tag string, starredOn
 	var ftsSet map[string]bool
 	q := strings.TrimSpace(query)
 	if q != "" {
-		if len([]rune(q)) >= 3 {
-			if rows, err := s.db.QueryContext(ctx, `SELECT highlight_id FROM highlights_fts WHERE highlights_fts MATCH ? LIMIT 200`, escapeFTSQuery(q)); err == nil {
+		if ftsQ := escapeFTSQuery(q); ftsQ != "" {
+			if rows, err := s.db.QueryContext(ctx, `SELECT highlight_id FROM highlights_fts WHERE highlights_fts MATCH ?`, ftsQ); err == nil {
 				ftsSet = map[string]bool{}
 				for rows.Next() {
 					var id string
@@ -50,9 +50,12 @@ func (s *Store) ListHighlights(ctx context.Context, query, tag string, starredOn
 			}
 		}
 		if len(ftsSet) == 0 {
-			like := "%" + strings.ToLower(q) + "%"
-			where = append(where, `(LOWER(h.quote_zh) LIKE ? OR LOWER(h.quote_en) LIKE ? OR LOWER(h.note) LIKE ? OR LOWER(h.tags_json) LIKE ? OR LOWER(w.title) LIKE ?)`)
-			args = append(args, like, like, like, like, like)
+			ftsSet = nil
+			for _, tok := range strings.Fields(q) {
+				like := "%" + escapeLike(strings.ToLower(tok)) + "%"
+				where = append(where, `(LOWER(h.quote_zh) LIKE ? ESCAPE '\' OR LOWER(h.quote_en) LIKE ? ESCAPE '\' OR LOWER(h.note) LIKE ? ESCAPE '\' OR LOWER(h.tags_json) LIKE ? ESCAPE '\' OR LOWER(w.title) LIKE ? ESCAPE '\')`)
+				args = append(args, like, like, like, like, like)
+			}
 		}
 	}
 
@@ -109,7 +112,7 @@ func (s *Store) GetHighlightRecord(ctx context.Context, id string) (hl *Highligh
 		       h.timestamp_ms, h.raw_still_path, h.burned_still_path, h.quote_zh, h.quote_en,
 		       h.note, h.tags_json, h.starred, h.burn_subtitle, h.created_at
 		FROM highlights h JOIN works w ON w.id=h.work_id
-		WHERE h.id=? AND h.deleted_at IS NULL`, id,
+		WHERE h.id=? AND h.deleted_at IS NULL AND w.deleted_at IS NULL`, id,
 	).Scan(&h.ID, &h.WorkID, &h.EpisodeID, &h.WorkTitle, &h.WorkYear, &h.EpisodeLabel,
 		&h.TimestampMs, &rawRel, &burnedRel, &h.QuoteZh, &h.QuoteEn,
 		&h.Note, &tagsJSON, &starred, &burnSub, &h.CreatedAt)
@@ -201,7 +204,7 @@ func (s *Store) UpdateHighlight(ctx context.Context, id string, note, quoteZh, q
 	err = tx.QueryRowContext(ctx, `
 		SELECT h.work_id, w.title, h.note, h.quote_zh, h.quote_en, h.tags_json, h.starred, h.burn_subtitle, h.burned_still_path
 		FROM highlights h JOIN works w ON w.id=h.work_id
-		WHERE h.id=? AND h.deleted_at IS NULL`, id,
+		WHERE h.id=? AND h.deleted_at IS NULL AND w.deleted_at IS NULL`, id,
 	).Scan(&workID, &workTitle, &curNote, &curZh, &curEn, &curTagsJSON, &curStar, &curBurn, &curBurned)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound("高光记录不存在")
@@ -273,7 +276,7 @@ func (s *Store) SoftDeleteHighlight(ctx context.Context, id string) error {
 	defer tx.Rollback()
 
 	var workID, title, quote string
-	if err := tx.QueryRowContext(ctx, `SELECT h.work_id, w.title, h.quote_zh FROM highlights h JOIN works w ON w.id=h.work_id WHERE h.id=? AND h.deleted_at IS NULL`, id).Scan(&workID, &title, &quote); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT h.work_id, w.title, h.quote_zh FROM highlights h JOIN works w ON w.id=h.work_id WHERE h.id=? AND h.deleted_at IS NULL AND w.deleted_at IS NULL`, id).Scan(&workID, &title, &quote); err != nil {
 		if err == sql.ErrNoRows {
 			return ErrNotFound("高光记录不存在")
 		}
@@ -302,4 +305,41 @@ func (s *Store) rebuildHighlightFTSTx(ctx context.Context, tx *sql.Tx, id, workI
 		id, workID, workTitle, zh, en, note, strings.Join(tags, " "),
 	)
 	return err
+}
+
+func (s *Store) rebuildHighlightFTSByIDTx(ctx context.Context, tx *sql.Tx, highlightID string) error {
+	var workID, workTitle, zh, en, note, tagsJSON string
+	err := tx.QueryRowContext(ctx, `
+		SELECT h.work_id, w.title, h.quote_zh, h.quote_en, h.note, h.tags_json
+		FROM highlights h JOIN works w ON w.id=h.work_id
+		WHERE h.id=? AND h.deleted_at IS NULL AND w.deleted_at IS NULL`, highlightID,
+	).Scan(&workID, &workTitle, &zh, &en, &note, &tagsJSON)
+	if err != nil {
+		return nil
+	}
+	return s.rebuildHighlightFTSTx(ctx, tx, highlightID, workID, workTitle, zh, en, note, unmarshalStringSlice(tagsJSON))
+}
+
+func (s *Store) rebuildHighlightsFTSForWorkTx(ctx context.Context, tx *sql.Tx, workID, workTitle string) error {
+	type hlRow struct {
+		id, zh, en, note, tagsJSON string
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, quote_zh, quote_en, note, tags_json FROM highlights WHERE work_id=? AND deleted_at IS NULL`, workID)
+	if err != nil {
+		return err
+	}
+	var list []hlRow
+	for rows.Next() {
+		var r hlRow
+		if rows.Scan(&r.id, &r.zh, &r.en, &r.note, &r.tagsJSON) == nil {
+			list = append(list, r)
+		}
+	}
+	rows.Close()
+	for _, r := range list {
+		if err := s.rebuildHighlightFTSTx(ctx, tx, r.id, workID, workTitle, r.zh, r.en, r.note, unmarshalStringSlice(r.tagsJSON)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -28,7 +28,7 @@ export function CollectionsView({ activeCollectionId }: { activeCollectionId?: s
         </div>
       );
     }
-    const items = col.workIds.map((id) => works.find((w) => w.id === id)).filter((w): w is Work => Boolean(w));
+    const items = (col.workIds ?? []).map((id) => works.find((w) => w.id === id)).filter((w): w is Work => Boolean(w));
     const watchedCount = items.filter((w) => w.status === 'watched').length;
 
     return (
@@ -95,38 +95,108 @@ export function CollectionsView({ activeCollectionId }: { activeCollectionId?: s
             ))}
           </div>
         ) : (
-          <div className="compact-table-wrap">
-            <table className="compact-table">
-              <thead>
-                <tr>
-                  {col.kind === 'ordered' && <th style={{ width: 64 }}>序号</th>}
-                  <th>作品</th>
-                  <th>片源规格</th>
-                  <th style={{ textAlign: 'right' }}>体积</th>
-                  <th style={{ textAlign: 'right' }}>评分</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((w, i) => (
-                  <tr key={w.id} onClick={() => navigate({ page: 'detail', id: w.id })}>
-                    {col.kind === 'ordered' && <td className="k-mono" style={{ color: 'var(--k-text-2)' }}>#{String(i + 1).padStart(2, '0')}</td>}
-                    <td>
-                      <strong>{w.title}</strong> <span style={{ color: 'var(--k-text-3)', marginLeft: 4 }}>{w.year || ''}</span>
-                    </td>
-                    <td>
-                      <span className={w.hasMedia ? 'k-badge-spec' : 'k-badge-archive'}>{w.hasMedia ? w.media?.resolution : '仅档案'}</span>
-                    </td>
-                    <td className="k-mono" style={{ textAlign: 'right', color: 'var(--k-text-2)' }}>
-                      {w.hasMedia ? `${(w.totalSizeGB || w.media?.fileSizeGB || 0).toFixed(1)} GB` : '—'}
-                    </td>
-                    <td className="k-nums" style={{ textAlign: 'right', color: 'var(--k-gold)', fontWeight: 600 }}>
-                      {w.rating != null ? `★ ${w.rating.toFixed(1)}` : '—'}
-                    </td>
+          <>
+            <div className="compact-table-wrap">
+              <table className="compact-table">
+                <thead>
+                  <tr>
+                    {col.kind === 'ordered' && <th style={{ width: 64 }}>序号</th>}
+                    <th>作品</th>
+                    <th>片源规格</th>
+                    <th style={{ textAlign: 'right' }}>体积</th>
+                    <th style={{ textAlign: 'right' }}>评分</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {items.map((w, i) => (
+                    <tr key={w.id} onClick={() => navigate({ page: 'detail', id: w.id })}>
+                      {col.kind === 'ordered' && <td className="k-mono" style={{ color: 'var(--k-text-2)' }}>#{String(i + 1).padStart(2, '0')}</td>}
+                      <td>
+                        <strong>{w.title}</strong> <span style={{ color: 'var(--k-text-3)', marginLeft: 4 }}>{w.year || ''}</span>
+                      </td>
+                      <td>
+                        <span className={w.hasMedia ? 'k-badge-spec' : 'k-badge-archive'}>{w.hasMedia ? (w.media?.resolution ?? '已入库') : '仅档案'}</span>
+                      </td>
+                      <td className="k-mono" style={{ textAlign: 'right', color: 'var(--k-text-2)' }}>
+                        {w.hasMedia ? `${(w.totalSizeGB || w.media?.fileSizeGB || 0).toFixed(1)} GB` : '—'}
+                      </td>
+                      <td className="k-nums" style={{ textAlign: 'right', color: 'var(--k-gold)', fontWeight: 600 }}>
+                        {w.rating != null ? `★ ${w.rating.toFixed(1)}` : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="mobile-compact-list">
+              {items.map((w, i) => {
+                const gb = w.totalSizeGB || w.media?.fileSizeGB || 0;
+                const cover = w.posterUrl || w.backdropUrl;
+                return (
+                  <div key={w.id} className="mobile-compact-row" onClick={() => navigate({ page: 'detail', id: w.id })}>
+                    {col.kind === 'ordered' && (
+                      <span className="k-mono" style={{ fontSize: 12, color: 'var(--k-text-3)', width: 28, flexShrink: 0 }}>
+                        #{String(i + 1).padStart(2, '0')}
+                      </span>
+                    )}
+                    <div
+                      style={{
+                        width: 42,
+                        height: 58,
+                        borderRadius: 6,
+                        overflow: 'hidden',
+                        flexShrink: 0,
+                        background: `linear-gradient(145deg, ${w.posterTone?.[0] ?? '#181c26'}, ${w.posterTone?.[1] ?? '#10131a'})`,
+                      }}
+                    >
+                      {cover && <img src={cover} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div className="k-truncate" style={{ fontWeight: 600, fontSize: 14 }}>
+                        {w.title} <span style={{ color: 'var(--k-text-3)', fontWeight: 400 }}>{w.year || ''}</span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 5, flexWrap: 'wrap' }}>
+                        <span className={w.hasMedia ? 'k-badge-spec' : 'k-badge-archive'}>
+                          {w.hasMedia ? (w.media?.resolution ?? '已入库') : '仅档案'}
+                        </span>
+                        {col.kind === 'ordered' && reorderMode && (
+                          <div style={{ display: 'inline-flex', gap: 4 }} onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              className="poster-reorder-btn"
+                              aria-label="上移"
+                              disabled={i === 0}
+                              onClick={() => void reorderCollectionItem(col.id, w.id, -1)}
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              className="poster-reorder-btn"
+                              aria-label="下移"
+                              disabled={i === items.length - 1}
+                              onClick={() => void reorderCollectionItem(col.id, w.id, 1)}
+                            >
+                              ↓
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                      <div className="k-nums" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--k-gold)' }}>
+                        {w.rating != null ? `★ ${w.rating.toFixed(1)}` : '—'}
+                      </div>
+                      <div className="k-mono" style={{ fontSize: 11.5, color: 'var(--k-text-3)', marginTop: 4 }}>
+                        {w.hasMedia ? `${gb.toFixed(1)}G` : '0G'}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </div>
     );
@@ -182,7 +252,7 @@ export function CollectionsView({ activeCollectionId }: { activeCollectionId?: s
       ) : (
         <div className="collections-grid">
           {collections.map((col) => {
-            const items = col.workIds.map((id) => works.find((w) => w.id === id)).filter((w): w is Work => Boolean(w));
+            const items = (col.workIds ?? []).map((id) => works.find((w) => w.id === id)).filter((w): w is Work => Boolean(w));
             const watched = items.filter((w) => w.status === 'watched').length;
             return (
               <article key={col.id} className="collection-card" onClick={() => navigate({ page: 'collection', id: col.id })}>

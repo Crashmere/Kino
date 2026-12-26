@@ -39,6 +39,8 @@ export function AnchoredPopover({
   const isMobile = useIsMobile(768);
   useBodyScrollLock(open && isMobile);
   const panelRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [coords, setCoords] = useState<{ top: number; left: number; origin: string }>({
     top: 0,
     left: 0,
@@ -47,8 +49,8 @@ export function AnchoredPopover({
 
   useEffect(() => {
     if (!open) return;
-    return pushEscapeHandler(onClose);
-  }, [open, onClose]);
+    return pushEscapeHandler(() => onCloseRef.current());
+  }, [open]);
 
   useEffect(() => {
     if (!open || isMobile) return;
@@ -56,11 +58,11 @@ export function AnchoredPopover({
       const target = e.target as Node;
       if (panelRef.current?.contains(target)) return;
       if (anchorRef.current?.contains(target)) return;
-      onClose();
+      onCloseRef.current();
     };
     window.addEventListener('pointerdown', onPointerDown, true);
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, [open, isMobile, onClose, anchorRef]);
+  }, [open, isMobile, anchorRef]);
 
   useLayoutEffect(() => {
     if (!open || isMobile) return;

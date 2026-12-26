@@ -7,14 +7,14 @@ import (
 )
 
 func (s *Store) ListCollections(ctx context.Context) ([]CollectionDTO, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, kind, description, created_at, updated_at FROM collections ORDER BY updated_at DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, kind, description, created_at FROM collections ORDER BY updated_at DESC, created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
-	var cols []CollectionDTO
+	cols := []CollectionDTO{}
 	for rows.Next() {
 		var c CollectionDTO
-		if rows.Scan(&c.ID, &c.Name, &c.Kind, &c.Description, &c.CreatedAt, &c.UpdatedAt) == nil {
+		if rows.Scan(&c.ID, &c.Name, &c.Kind, &c.Description, &c.CreatedAt) == nil {
 			c.WorkIDs = []string{}
 			cols = append(cols, c)
 		}
@@ -29,8 +29,8 @@ func (s *Store) ListCollections(ctx context.Context) ([]CollectionDTO, error) {
 
 func (s *Store) GetCollection(ctx context.Context, colID string) (*CollectionDTO, error) {
 	var c CollectionDTO
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, kind, description, created_at, updated_at FROM collections WHERE id=?`, colID).
-		Scan(&c.ID, &c.Name, &c.Kind, &c.Description, &c.CreatedAt, &c.UpdatedAt)
+	err := s.db.QueryRowContext(ctx, `SELECT id, name, kind, description, created_at FROM collections WHERE id=?`, colID).
+		Scan(&c.ID, &c.Name, &c.Kind, &c.Description, &c.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound("合集不存在")
 	}
@@ -53,15 +53,36 @@ func (s *Store) loadCollectionWorkIDs(ctx context.Context, colID string) []strin
 	defer rows.Close()
 	out := []string{}
 	for rows.Next() {
-		var wid string
-		if rows.Scan(&wid) == nil {
-			out = append(out, wid)
+		var id string
+		if rows.Scan(&id) == nil {
+			out = append(out, id)
 		}
 	}
 	return out
 }
 
-func (s *Store) CreateCollection(ctx context.Context, name, kind, desc string, workIDs []string) (*CollectionDTO, error) {
+func (s *Store) filterExistingWorkIDsTx(ctx context.Context, tx *sql.Tx, workIDs []string) ([]string, error) {
+	seen := map[string]bool{}
+	valid := make([]string, 0, len(workIDs))
+	for _, raw := range workIDs {
+		wid := strings.TrimSpace(raw)
+		if wid == "" || seen[wid] {
+			continue
+		}
+		seen[wid] = true
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM works WHERE id=? AND deleted_at IS NULL`, wid).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists == 0 {
+			return nil, ErrBadRequest("INVALID_WORK_ID", "合集包含不存在或已删除的作品 ID："+wid)
+		}
+		valid = append(valid, wid)
+	}
+	return valid, nil
+}
+
+func (s *Store) CreateCollection(ctx context.Context, name, kind, description string, workIDs []string) (*CollectionDTO, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, ErrBadRequest("INVALID_NAME", "合集名称不能为空")
@@ -71,21 +92,29 @@ func (s *Store) CreateCollection(ctx context.Context, name, kind, desc string, w
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	now := NowUTC()
 	id := NewID("col_", 6)
+	now := NowUTC()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `INSERT INTO collections(id, name, kind, description, created_at, updated_at) VALUES (?,?,?,?,?,?)`,
-		id, name, kind, strings.TrimSpace(desc), now, now); err != nil {
+	validIDs, err := s.filterExistingWorkIDsTx(ctx, tx, workIDs)
+	if err != nil {
 		return nil, err
 	}
-	for i, wid := range workIDs {
-		_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO collection_items(collection_id, work_id, position, added_at) VALUES (?,?,?,?)`, id, wid, i, now)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO collections(id, name, kind, description, created_at, updated_at) VALUES (?,?,?,?,?,?)`,
+		id, name, kind, strings.TrimSpace(description), now, now); err != nil {
+		return nil, err
+	}
+	for idx, wid := range validIDs {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO collection_items(collection_id, work_id, position, added_at) VALUES (?,?,?,?)
+			ON CONFLICT(collection_id, work_id) DO UPDATE SET position=excluded.position`, id, wid, idx, now); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -147,9 +176,17 @@ func (s *Store) AddWorksToCollection(ctx context.Context, colID string, workIDs 
 		return err
 	}
 	defer tx.Rollback()
-	for _, wid := range workIDs {
+	validIDs, err := s.filterExistingWorkIDsTx(ctx, tx, workIDs)
+	if err != nil {
+		return err
+	}
+	for _, wid := range validIDs {
 		maxPos++
-		_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO collection_items(collection_id, work_id, position, added_at) VALUES (?,?,?,?)`, colID, wid, maxPos, now)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO collection_items(collection_id, work_id, position, added_at) VALUES (?,?,?,?)
+			ON CONFLICT(collection_id, work_id) DO NOTHING`, colID, wid, maxPos, now); err != nil {
+			return err
+		}
 	}
 	_, _ = tx.ExecContext(ctx, `UPDATE collections SET updated_at=? WHERE id=?`, now, colID)
 	return tx.Commit()
@@ -159,9 +196,13 @@ func (s *Store) RemoveWorkFromCollection(ctx context.Context, colID, workID stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `DELETE FROM collection_items WHERE collection_id=? AND work_id=?`, colID, workID)
+	if err == nil {
+		_, _ = s.db.ExecContext(ctx, `UPDATE collections SET updated_at=? WHERE id=?`, NowUTC(), colID)
+	}
 	return err
 }
 
+// ReorderCollectionItems atomically synchronizes the collection's member list and 0..N-1 ordering.
 func (s *Store) ReorderCollectionItems(ctx context.Context, colID string, orderedWorkIDs []string) (*CollectionDTO, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -170,10 +211,41 @@ func (s *Store) ReorderCollectionItems(ctx context.Context, colID string, ordere
 		return nil, err
 	}
 	defer tx.Rollback()
-	for idx, wid := range orderedWorkIDs {
-		_, _ = tx.ExecContext(ctx, `UPDATE collection_items SET position=? WHERE collection_id=? AND work_id=?`, idx, colID, wid)
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM collections WHERE id=?`, colID).Scan(&exists); err != nil || exists == 0 {
+		return nil, ErrNotFound("合集不存在")
 	}
-	_, _ = tx.ExecContext(ctx, `UPDATE collections SET updated_at=? WHERE id=?`, NowUTC(), colID)
+	validIDs, err := s.filterExistingWorkIDsTx(ctx, tx, orderedWorkIDs)
+	if err != nil {
+		return nil, err
+	}
+	addedAtMap := map[string]string{}
+	if rows, err := tx.QueryContext(ctx, `SELECT work_id, added_at FROM collection_items WHERE collection_id=?`, colID); err == nil {
+		for rows.Next() {
+			var wid, at string
+			if rows.Scan(&wid, &at) == nil {
+				addedAtMap[wid] = at
+			}
+		}
+		rows.Close()
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM collection_items WHERE collection_id=?`, colID); err != nil {
+		return nil, err
+	}
+	now := NowUTC()
+	for idx, wid := range validIDs {
+		at := addedAtMap[wid]
+		if at == "" {
+			at = now
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO collection_items(collection_id, work_id, position, added_at) VALUES (?,?,?,?)`,
+			colID, wid, idx, at); err != nil {
+			return nil, err
+		}
+	}
+	_, _ = tx.ExecContext(ctx, `UPDATE collections SET updated_at=? WHERE id=?`, now, colID)
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}

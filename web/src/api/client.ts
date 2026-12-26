@@ -197,21 +197,25 @@ export const kinoApi = {
       keepalive: true,
       credentials: 'same-origin',
     }).catch(() => {}),
-  savePlaybackProgress: (body: {
-    workId: string;
-    episodeId?: string;
-    positionMs: number;
-    durationMs: number;
-    playedDeltaSec: number;
-    audioTrackId?: string;
-    primarySubId?: string;
-    secondarySubId?: string;
-    audioLang?: string;
-    subLang?: string;
-  }) =>
+  savePlaybackProgress: (
+    body: {
+      workId: string;
+      episodeId?: string;
+      positionMs: number;
+      durationMs: number;
+      playedDeltaSec: number;
+      audioTrackId?: string;
+      primarySubId?: string;
+      secondarySubId?: string;
+      audioLang?: string;
+      subLang?: string;
+    },
+    opts?: { keepalive?: boolean },
+  ) =>
     request<{ completed: boolean; autoLogged: boolean }>('/api/playback/progress', {
       method: 'PUT',
       body: JSON.stringify(body),
+      keepalive: opts?.keepalive,
     }),
   getSubtitleCues: (mediaId: string, subId: string, signal?: AbortSignal) =>
     request<{ subtitleId: string; format: string; offsetSec: number; cues: SubtitleLine[] }>(

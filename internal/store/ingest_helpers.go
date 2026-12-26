@@ -32,7 +32,7 @@ func (s *Store) CheckDuplicateSHA256(ctx context.Context, hash string) (existing
 	err := s.db.QueryRowContext(ctx, `
 		SELECT m.id, w.title, m.status FROM media_files m
 		JOIN works w ON w.id = m.work_id
-		WHERE LOWER(m.sha256) = ? LIMIT 1`, hash,
+		WHERE m.sha256 = ? AND m.status = 'active' AND w.deleted_at IS NULL LIMIT 1`, hash,
 	).Scan(&existingID, &title, &status)
 	if err == nil {
 		return existingID, title, status, true
@@ -113,7 +113,11 @@ func (s *Store) AbortUploadSession(ctx context.Context, id string) error {
 }
 
 func (s *Store) CleanupExpiredUploads(ctx context.Context) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, temp_path FROM upload_sessions WHERE status='uploading' AND expires_at <= ?`, NowUTC())
+	staleVerifying := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, temp_path FROM upload_sessions
+		WHERE (status='uploading' AND expires_at <= ?) OR (status='verifying' AND updated_at <= ?)`,
+		NowUTC(), staleVerifying)
 	if err != nil {
 		return
 	}
@@ -134,6 +138,41 @@ func (s *Store) CleanupExpiredUploads(ctx context.Context) {
 
 // BindMediaFile binds a finalized media file inside data/media/ to a movie Work or Episode.
 // If replace=true, any existing active MediaFile on that slot is moved to trash cleanly while preserving upper-layer data.
+// ValidateBindSlot checks work/episode validity, duplicate SHA-256, and slot occupancy BEFORE touching files on disk.
+func (s *Store) ValidateBindSlot(ctx context.Context, workID, episodeID, shaHex string, replace bool) error {
+	if _, title, st, dup := s.CheckDuplicateSHA256(ctx, shaHex); dup {
+		return ErrConflict("DUPLICATE_SHA256", fmt.Sprintf("相同 SHA-256 的原件已存在于《%s》（%s）", title, st))
+	}
+	var workKind string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind FROM works WHERE id=? AND deleted_at IS NULL`, workID).Scan(&workKind); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrNotFound("目标作品不存在")
+		}
+		return err
+	}
+	if workKind == "series" && episodeID == "" {
+		return ErrBadRequest("MISSING_EPISODE", "剧集导入必须指定目标单集 episodeId")
+	}
+	if episodeID != "" {
+		var epCnt int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM episodes WHERE id=? AND work_id=? AND deleted_at IS NULL`, episodeID, workID).Scan(&epCnt); err != nil || epCnt == 0 {
+			return ErrNotFound("目标单集不存在或不属于该作品")
+		}
+	}
+	if !replace {
+		var oldID string
+		if episodeID == "" {
+			_ = s.db.QueryRowContext(ctx, `SELECT id FROM media_files WHERE work_id=? AND episode_id IS NULL AND status='active'`, workID).Scan(&oldID)
+		} else {
+			_ = s.db.QueryRowContext(ctx, `SELECT id FROM media_files WHERE episode_id=? AND status='active'`, episodeID).Scan(&oldID)
+		}
+		if oldID != "" {
+			return ErrConflict("MEDIA_EXISTS", "目标条目已绑定视频原件，如需更换请使用显式替换")
+		}
+	}
+	return nil
+}
+
 func (s *Store) BindMediaFile(ctx context.Context, workID, episodeID, relPath, origFilename, shaHex string, sizeBytes int64, replace bool) (string, error) {
 	if _, title, st, dup := s.CheckDuplicateSHA256(ctx, shaHex); dup {
 		return "", ErrConflict("DUPLICATE_SHA256", fmt.Sprintf("相同 SHA-256 的原件已存在于《%s》（%s）", title, st))
@@ -142,6 +181,7 @@ func (s *Store) BindMediaFile(ctx context.Context, workID, episodeID, relPath, o
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	retentionDays := s.GetIntSetting(ctx, "trash_retention_days", 14)
 	now := NowUTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -149,7 +189,23 @@ func (s *Store) BindMediaFile(ctx context.Context, workID, episodeID, relPath, o
 	}
 	defer tx.Rollback()
 
-	// Check existing active media on target slot
+	var workKind string
+	if err := tx.QueryRowContext(ctx, `SELECT kind FROM works WHERE id=? AND deleted_at IS NULL`, workID).Scan(&workKind); err != nil {
+		if err == sql.ErrNoRows {
+			return "", ErrNotFound("目标作品不存在")
+		}
+		return "", err
+	}
+	if workKind == "series" && episodeID == "" {
+		return "", ErrBadRequest("MISSING_EPISODE", "剧集导入必须指定目标单集 episodeId")
+	}
+	if episodeID != "" {
+		var epCnt int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM episodes WHERE id=? AND work_id=? AND deleted_at IS NULL`, episodeID, workID).Scan(&epCnt); err != nil || epCnt == 0 {
+			return "", ErrNotFound("目标单集不存在或不属于该作品")
+		}
+	}
+
 	var oldID, oldRel, oldSpec string
 	var oldSize int64
 	if episodeID == "" {
@@ -157,6 +213,9 @@ func (s *Store) BindMediaFile(ctx context.Context, workID, episodeID, relPath, o
 	} else {
 		_ = tx.QueryRowContext(ctx, `SELECT id, rel_path, spec_label, size_bytes FROM media_files WHERE episode_id=? AND status='active'`, episodeID).Scan(&oldID, &oldRel, &oldSpec, &oldSize)
 	}
+
+	var movedOldSrc, movedOldDst string
+	var oldEmbSubPaths []string
 	if oldID != "" {
 		if !replace {
 			return "", ErrConflict("MEDIA_EXISTS", "目标条目已绑定视频原件，如需更换请使用显式替换")
@@ -165,19 +224,46 @@ func (s *Store) BindMediaFile(ctx context.Context, workID, episodeID, relPath, o
 		trashRel := filepath.ToSlash(filepath.Join(trashID, filepath.Base(oldRel)))
 		srcAbs := filepath.Join(s.cfg.MediaDir(), filepath.FromSlash(oldRel))
 		dstAbs := filepath.Join(s.cfg.TrashDir(), filepath.FromSlash(trashRel))
-		_ = os.MkdirAll(filepath.Dir(dstAbs), 0o755)
-		if _, err := os.Stat(srcAbs); err == nil {
-			_ = os.Rename(srcAbs, dstAbs)
+
+		if sRows, err := tx.QueryContext(ctx, `SELECT rel_path FROM media_subtitles WHERE media_file_id=? AND source='embedded' AND rel_path<>''`, oldID); err == nil {
+			for sRows.Next() {
+				var sr string
+				if sRows.Scan(&sr) == nil {
+					oldEmbSubPaths = append(oldEmbSubPaths, sr)
+				}
+			}
+			sRows.Close()
 		}
-		_, _ = tx.ExecContext(ctx, `UPDATE media_files SET status='trashed', rel_path=?, updated_at=? WHERE id=?`, trashRel, now, oldID)
+
+		if _, err := tx.ExecContext(ctx, `UPDATE media_files SET status='trashed', rel_path=?, updated_at=? WHERE id=?`, trashRel, now, oldID); err != nil {
+			return "", err
+		}
 		_, _ = tx.ExecContext(ctx, `UPDATE media_subtitles SET media_file_id=NULL WHERE media_file_id=? AND source='external'`, oldID)
 		_, _ = tx.ExecContext(ctx, `DELETE FROM media_subtitles WHERE media_file_id=? AND source='embedded'`, oldID)
-		exp := time.Now().UTC().Add(14 * 24 * time.Hour).Format(time.RFC3339)
-		_, _ = tx.ExecContext(ctx, `
+		exp := time.Now().UTC().Add(time.Duration(retentionDays) * 24 * time.Hour).Format(time.RFC3339)
+		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO trash_items(id, entity_type, entity_id, work_id, title, origin_note, trash_rel_path, original_rel_path, size_bytes, deleted_at, expires_at)
 			VALUES (?,'media_release',?,?,?, ?,?,?, ?,?,?)`,
 			trashID, oldID, workID, fmt.Sprintf("被替换的旧原件 (%s)", oldSpec), "显式替换时保留历史评分、高光与外挂字幕", trashRel, oldRel, oldSize, now, exp,
-		)
+		); err != nil {
+			return "", err
+		}
+		if _, err := os.Stat(srcAbs); err == nil {
+			if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
+				return "", err
+			}
+			if err := os.Rename(srcAbs, dstAbs); err != nil {
+				return "", fmt.Errorf("move replaced media to trash: %w", err)
+			}
+			movedOldSrc, movedOldDst = srcAbs, dstAbs
+		}
+	}
+
+	rollbackMove := func() {
+		if movedOldDst != "" && movedOldSrc != "" {
+			_ = os.Rename(movedOldDst, movedOldSrc)
+			_ = os.Remove(filepath.Dir(movedOldDst))
+		}
 	}
 
 	mediaID := NewID("mf_", 6)
@@ -194,10 +280,10 @@ func (s *Store) BindMediaFile(ctx context.Context, workID, episodeID, relPath, o
 		mediaID, workID, epParam, relPath, origFilename, ext, sizeBytes, strings.ToLower(shaHex), now, now,
 	)
 	if err != nil {
+		rollbackMove()
 		return "", err
 	}
 
-	// Re-link any orphaned external subtitles for this work/episode to the new media file
 	if episodeID == "" {
 		_, _ = tx.ExecContext(ctx, `UPDATE media_subtitles SET media_file_id=? WHERE work_id=? AND episode_id IS NULL AND source='external'`, mediaID, workID)
 	} else {
@@ -205,7 +291,16 @@ func (s *Store) BindMediaFile(ctx context.Context, workID, episodeID, relPath, o
 	}
 
 	if err := tx.Commit(); err != nil {
+		rollbackMove()
 		return "", err
+	}
+
+	if oldID != "" {
+		_ = os.RemoveAll(filepath.Join(s.cfg.SpritesDir(), oldID))
+		s.cleanupExportsForMedia(ctx, oldID)
+		for _, sr := range oldEmbSubPaths {
+			_ = os.Remove(filepath.Join(s.cfg.SubtitlesDir(), filepath.FromSlash(sr)))
+		}
 	}
 	return mediaID, nil
 }
@@ -238,10 +333,13 @@ func (s *Store) GetMediaRecord(ctx context.Context, mediaID string) (*MediaRecor
 	var r MediaRecord
 	var hasSpr int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, work_id, COALESCE(episode_id,''), rel_path, orig_filename, container, size_bytes, sha256,
-		       duration_ms, width, height, video_codec, bit_depth, hdr_type, fps_num, fps_den, bitrate_bps,
-		       spec_label, has_sprite, sprite_vtt_path
-		FROM media_files WHERE id=? AND status='active'`, mediaID,
+		SELECT m.id, m.work_id, COALESCE(m.episode_id,''), m.rel_path, m.orig_filename, m.container, m.size_bytes, m.sha256,
+		       m.duration_ms, m.width, m.height, m.video_codec, m.bit_depth, m.hdr_type, m.fps_num, m.fps_den, m.bitrate_bps,
+		       m.spec_label, m.has_sprite, m.sprite_vtt_path
+		FROM media_files m
+		JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
+		LEFT JOIN episodes e ON e.id = m.episode_id
+		WHERE m.id=? AND m.status='active' AND (m.episode_id IS NULL OR e.deleted_at IS NULL)`, mediaID,
 	).Scan(&r.ID, &r.WorkID, &r.EpisodeID, &r.RelPath, &r.OrigFilename, &r.Container, &r.SizeBytes, &r.SHA256,
 		&r.DurationMs, &r.Width, &r.Height, &r.VideoCodec, &r.BitDepth, &r.HDRType, &r.FPSNum, &r.FPSDen,
 		&r.BitrateBps, &r.SpecLabel, &hasSpr, &r.SpriteVTT)
@@ -260,9 +358,24 @@ func (s *Store) GetActiveMediaForTarget(ctx context.Context, workID, episodeID s
 	var mid string
 	var err error
 	if episodeID != "" {
-		err = s.db.QueryRowContext(ctx, `SELECT id FROM media_files WHERE episode_id=? AND status='active'`, episodeID).Scan(&mid)
+		if workID != "" {
+			err = s.db.QueryRowContext(ctx, `
+				SELECT m.id FROM media_files m
+				JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
+				JOIN episodes e ON e.id = m.episode_id AND e.deleted_at IS NULL
+				WHERE m.episode_id=? AND m.work_id=? AND m.status='active'`, episodeID, workID).Scan(&mid)
+		} else {
+			err = s.db.QueryRowContext(ctx, `
+				SELECT m.id FROM media_files m
+				JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
+				JOIN episodes e ON e.id = m.episode_id AND e.deleted_at IS NULL
+				WHERE m.episode_id=? AND m.status='active'`, episodeID).Scan(&mid)
+		}
 	} else {
-		err = s.db.QueryRowContext(ctx, `SELECT id FROM media_files WHERE work_id=? AND episode_id IS NULL AND status='active'`, workID).Scan(&mid)
+		err = s.db.QueryRowContext(ctx, `
+			SELECT m.id FROM media_files m
+			JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
+			WHERE m.work_id=? AND m.episode_id IS NULL AND m.status='active'`, workID).Scan(&mid)
 	}
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound("该条目当前为「仅档案」态，尚未绑定视频原件")
@@ -274,7 +387,12 @@ func (s *Store) GetActiveMediaForTarget(ctx context.Context, workID, episodeID s
 }
 
 func (s *Store) ListAllActiveMediaRecords(ctx context.Context) ([]MediaRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM media_files WHERE status='active' ORDER BY created_at ASC`)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.id FROM media_files m
+		JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
+		LEFT JOIN episodes e ON e.id = m.episode_id
+		WHERE m.status='active' AND (m.episode_id IS NULL OR e.deleted_at IS NULL)
+		ORDER BY m.created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +549,9 @@ func (s *Store) DeleteExternalSubtitle(ctx context.Context, subID string) error 
 
 // Agent /ingest/v1/ diagnostics & lookup
 func (s *Store) Diagnostics(ctx context.Context, filter string) ([]WorkDTO, error) {
-	switch filter {
+	switch strings.TrimSpace(filter) {
+	case "", "all":
+		return s.ListWorks(ctx, WorkFilter{Sort: "recent"})
 	case "archive_want":
 		return s.ListWorks(ctx, WorkFilter{Preset: "archiveWant", Sort: "recent"})
 	case "missing_zh_sub":
@@ -449,14 +569,17 @@ func (s *Store) Diagnostics(ctx context.Context, filter string) ([]WorkDTO, erro
 		}
 		return out, nil
 	default:
-		return s.ListWorks(ctx, WorkFilter{Sort: "recent"})
+		return nil, ErrBadRequest("INVALID_FILTER", "不支持的诊断过滤器："+filter)
 	}
 }
 
 func (s *Store) LookupWork(ctx context.Context, tmdb, imdb, douban, bangumi, sha, title string, year int) (*WorkDTO, error) {
 	var id string
 	if sha != "" {
-		_ = s.db.QueryRowContext(ctx, `SELECT work_id FROM media_files WHERE LOWER(sha256)=LOWER(?) LIMIT 1`, sha).Scan(&id)
+		_ = s.db.QueryRowContext(ctx, `
+			SELECT m.work_id FROM media_files m
+			JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
+			WHERE m.sha256 = ? AND m.status = 'active' LIMIT 1`, strings.ToLower(strings.TrimSpace(sha))).Scan(&id)
 	}
 	if id == "" && tmdb != "" {
 		_ = s.db.QueryRowContext(ctx, `SELECT id FROM works WHERE tmdb_id=? AND deleted_at IS NULL LIMIT 1`, tmdb).Scan(&id)

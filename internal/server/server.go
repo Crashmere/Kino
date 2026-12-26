@@ -4,13 +4,16 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/Crashmere/Kino/internal/config"
@@ -60,7 +63,6 @@ func NewHandler(cfg config.Config, st *store.Store, ing *ingest.Service, hls *me
 			}
 		}()
 
-		// Strip optional prefix so both /kino/... and direct /... work cleanly
 		relPath := r.URL.Path
 		if prefix != "" && (relPath == prefix || strings.HasPrefix(relPath, prefix+"/")) {
 			relPath = strings.TrimPrefix(relPath, prefix)
@@ -69,13 +71,11 @@ func NewHandler(cfg config.Config, st *store.Store, ing *ingest.Service, hls *me
 			}
 		}
 
-		// Health check
 		if relPath == "/healthz" {
 			s.handleHealthz(w, r)
 			return
 		}
 
-		// Agent /ingest/v1/ namespace (dedicated Bearer Token auth)
 		if strings.HasPrefix(relPath, "/ingest/v1/") {
 			if !s.authorizeIngest(r) {
 				writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "缺少或无效的导入专用 Bearer Token")
@@ -86,7 +86,6 @@ func NewHandler(cfg config.Config, st *store.Store, ing *ingest.Service, hls *me
 			return
 		}
 
-		// External player /ext/v1/ namespace (12h signed single-file token, GET/HEAD only)
 		if strings.HasPrefix(relPath, "/ext/v1/") {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "外部直链仅支持 GET/HEAD")
@@ -97,7 +96,6 @@ func NewHandler(cfg config.Config, st *store.Store, ing *ingest.Service, hls *me
 			return
 		}
 
-		// Web /api/ namespace
 		if strings.HasPrefix(relPath, "/api/") {
 			if isMutatingMethod(r.Method) && !s.checkOrigin(r) {
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "请求 Origin 未获允许")
@@ -108,7 +106,6 @@ func NewHandler(cfg config.Config, st *store.Store, ing *ingest.Service, hls *me
 			return
 		}
 
-		// Exact public icons, static assets & SPA fallback
 		s.serveStaticOrSPA(w, r, relPath)
 	})
 }
@@ -117,12 +114,20 @@ func cloneRequestWithPath(r *http.Request, newPath string) *http.Request {
 	r2 := r.Clone(r.Context())
 	u := *r.URL
 	u.Path = newPath
+	u.RawPath = ""
 	r2.URL = &u
 	return r2
 }
 
 func isMutatingMethod(m string) bool {
 	return m == http.MethodPost || m == http.MethodPut || m == http.MethodPatch || m == http.MethodDelete
+}
+
+func hostWithoutPort(h string) string {
+	if hn, _, err := net.SplitHostPort(h); err == nil {
+		return strings.ToLower(hn)
+	}
+	return strings.ToLower(strings.Trim(h, "[]"))
 }
 
 func (s *Server) checkOrigin(r *http.Request) bool {
@@ -135,7 +140,6 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 			return true
 		}
 	}
-	// Allow same-origin matching forwarded host/proto (handles nas LAN, vps:8443, ali, and localhost dev)
 	proto := r.Header.Get("X-Forwarded-Proto")
 	if proto == "" {
 		if r.TLS != nil {
@@ -148,8 +152,15 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 	if strings.EqualFold(origin, expected) {
 		return true
 	}
-	if strings.HasPrefix(origin, "http://127.0.0.1:") || strings.HasPrefix(origin, "http://localhost:") {
-		return true
+	// Only permit local Vite dev origins when the server itself is accessed on loopback
+	reqHost := hostWithoutPort(r.Host)
+	if reqHost == "127.0.0.1" || reqHost == "localhost" || reqHost == "::1" {
+		if u, err := url.Parse(origin); err == nil && u.Scheme == "http" {
+			oh := hostWithoutPort(u.Host)
+			if oh == "127.0.0.1" || oh == "localhost" {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -158,20 +169,16 @@ func (s *Server) authorizeIngest(r *http.Request) bool {
 	token := strings.TrimSpace(s.cfg.IngestToken)
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if token != "" {
-		if !strings.HasPrefix(auth, "Bearer ") {
+		if len(auth) < 7 || !strings.EqualFold(auth[:7], "bearer ") {
 			return false
 		}
-		got := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		got := strings.TrimSpace(auth[7:])
 		return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
 	}
-	// When no token is configured yet, allow only direct nas loopback (no X-Forwarded-For).
 	if r.Header.Get("X-Forwarded-For") != "" {
 		return false
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
+	host := hostWithoutPort(r.RemoteAddr)
 	return host == "127.0.0.1" || host == "::1"
 }
 
@@ -197,7 +204,6 @@ func (s *Server) serveStaticOrSPA(w http.ResponseWriter, r *http.Request, relPat
 		clean = "index.html"
 	}
 
-	// Exact MIME types for icons/manifest/wasm so GET and HEAD Content-Type always agree
 	setStrictMime := func(name string) {
 		switch strings.ToLower(path.Ext(name)) {
 		case ".png":
@@ -262,7 +268,6 @@ func (s *Server) serveStaticOrSPA(w http.ResponseWriter, r *http.Request, relPat
 		if serveEmbedded(clean, cc) {
 			return
 		}
-		// Never fall back to HTML for missing static asset / icon requests
 		if strings.Contains(path.Base(clean), ".") {
 			http.NotFound(w, r)
 			return
@@ -274,20 +279,32 @@ func (s *Server) serveStaticOrSPA(w http.ResponseWriter, r *http.Request, relPat
 	}
 }
 
+func isPrivate172(h string) bool {
+	if !strings.HasPrefix(h, "172.") {
+		return false
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	sec, err := strconv.Atoi(parts[1])
+	return err == nil && sec >= 16 && sec <= 31
+}
+
 func detectGateway(r *http.Request) (label string, isPublic bool) {
 	host := strings.ToLower(r.Host)
 	if strings.Contains(host, ":8443") {
 		return "vps:8443", true
 	}
-	if strings.HasPrefix(host, "127.0.0.1") || strings.HasPrefix(host, "localhost") ||
-		strings.HasPrefix(host, "192.168.") || strings.HasPrefix(host, "10.") ||
-		strings.HasSuffix(host, ".local") || strings.HasPrefix(host, "nas.") {
+	h := hostWithoutPort(host)
+	if h == "127.0.0.1" || h == "localhost" || h == "::1" ||
+		strings.HasPrefix(h, "192.168.") || strings.HasPrefix(h, "10.") ||
+		isPrivate172(h) || strings.HasSuffix(h, ".local") || strings.HasPrefix(h, "nas.") {
 		return "nas LAN", false
 	}
-	if strings.Contains(host, "ali") {
+	if strings.Contains(h, "ali") {
 		return "ali", true
 	}
-	// Treat external public domains as public gateway (cap default bitrate)
 	return host, true
 }
 
@@ -303,9 +320,41 @@ func requestBaseURL(r *http.Request, prefix string) string {
 	return proto + "://" + r.Host + strings.TrimSuffix(prefix, "/")
 }
 
+func setAttachmentDisposition(w http.ResponseWriter, filename string) {
+	clean := strings.NewReplacer("\r", "", "\n", "", `"`, "_", `\`, "_").Replace(strings.TrimSpace(filename))
+	if clean == "" {
+		clean = "download"
+	}
+	asciiFallback := media.SanitizeFilename(clean)
+	var asciiBuf strings.Builder
+	for _, r := range asciiFallback {
+		if r >= 32 && r < 127 && r != '"' && r != '\\' {
+			asciiBuf.WriteRune(r)
+		} else {
+			asciiBuf.WriteByte('_')
+		}
+	}
+	fb := strings.TrimSpace(asciiBuf.String())
+	if fb == "" {
+		fb = "download"
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fb, url.PathEscape(clean)))
+}
+
 func decodeJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
 	if err := dec.Decode(dst); err != nil {
+		return store.ErrBadRequest("INVALID_JSON", "请求体 JSON 格式无效："+err.Error())
+	}
+	return nil
+}
+
+func decodeOptionalJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return store.ErrBadRequest("INVALID_JSON", "请求体 JSON 格式无效："+err.Error())
 	}
 	return nil

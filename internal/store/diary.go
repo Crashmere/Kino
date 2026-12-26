@@ -12,18 +12,18 @@ import (
 )
 
 type CreateWatchLogInput struct {
-	WorkID             string   `json:"workId"`
-	SeasonID           string   `json:"seasonId,omitempty"`
-	EpisodeID          string   `json:"episodeId,omitempty"`
-	Scope              string   `json:"scope,omitempty"`
-	Date               string   `json:"date"`
-	RoundLabel         string   `json:"roundLabel"`
-	SourceType         string   `json:"sourceType"`
-	SourceLabel        string   `json:"sourceLabel"`
-	Rating             *float64 `json:"rating"`
-	Note               string   `json:"note"`
-	DurationMin        int      `json:"durationMin,omitempty"`
-	CreateArchiveWork  *struct {
+	WorkID            string   `json:"workId"`
+	SeasonID          string   `json:"seasonId,omitempty"`
+	EpisodeID         string   `json:"episodeId,omitempty"`
+	Scope             string   `json:"scope,omitempty"`
+	Date              string   `json:"date"`
+	RoundLabel        string   `json:"roundLabel"`
+	SourceType        string   `json:"sourceType"`
+	SourceLabel       string   `json:"sourceLabel"`
+	Rating            *float64 `json:"rating"`
+	Note              string   `json:"note"`
+	DurationMin       int      `json:"durationMin,omitempty"`
+	CreateArchiveWork *struct {
 		Title      string `json:"title"`
 		Year       int    `json:"year"`
 		RuntimeMin int    `json:"runtimeMin,omitempty"`
@@ -76,6 +76,7 @@ func (s *Store) ListWatchLogs(ctx context.Context, workID string, year int) ([]W
 
 func (s *Store) AddWatchLog(ctx context.Context, in CreateWatchLogInput) (*WatchLogDTO, error) {
 	workID := strings.TrimSpace(in.WorkID)
+	justCreatedArchive := false
 	if workID == "" && in.CreateArchiveWork != nil {
 		title := strings.TrimSpace(in.CreateArchiveWork.Title)
 		if title == "" {
@@ -107,6 +108,7 @@ func (s *Store) AddWatchLog(ctx context.Context, in CreateWatchLogInput) (*Watch
 			return nil, err
 		}
 		workID = created.ID
+		justCreatedArchive = true
 	}
 	if workID == "" {
 		return nil, ErrBadRequest("MISSING_WORK", "请指定关联作品或选择新建仅档案条目")
@@ -125,37 +127,15 @@ func (s *Store) AddWatchLog(ctx context.Context, in CreateWatchLogInput) (*Watch
 		return nil, err
 	}
 
-	// Determine whether media exists and real measured duration
-	var mfDurMs int64
-	hasMedia := false
-	if in.EpisodeID != "" {
-		if s.db.QueryRowContext(ctx, `SELECT duration_ms FROM media_files WHERE episode_id=? AND status='active'`, in.EpisodeID).Scan(&mfDurMs) == nil {
-			hasMedia = true
-		}
-	} else {
-		if s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(duration_ms),0) FROM media_files WHERE work_id=? AND status='active'`, workID).Scan(&mfDurMs) == nil && mfDurMs > 0 {
-			hasMedia = true
-		}
-	}
-
-	durMin := in.DurationMin
-	isEst := !hasMedia
-	if hasMedia && mfDurMs > 0 {
-		durMin = int(math.Round(float64(mfDurMs) / 60000.0))
-		isEst = false
-	} else if durMin <= 0 {
-		durMin = workRuntime
-		if durMin <= 0 {
-			durMin = 120
-		}
-	}
-
 	date := strings.TrimSpace(in.Date)
 	if date == "" {
 		date = TodayLocal()
+	} else if _, err := time.Parse("2006-01-02", date); err != nil {
+		return nil, ErrBadRequest("INVALID_DATE", "观影日期格式必须为 YYYY-MM-DD")
 	}
+
 	scope := strings.TrimSpace(in.Scope)
-	if scope == "" {
+	if scope == "" || scope == "work" {
 		if in.EpisodeID != "" {
 			scope = "episode"
 		} else if in.SeasonID != "" {
@@ -164,6 +144,64 @@ func (s *Store) AddWatchLog(ctx context.Context, in CreateWatchLogInput) (*Watch
 			scope = workKind
 		}
 	}
+	if scope != "movie" && scope != "series" && scope != "season" && scope != "episode" {
+		return nil, ErrBadRequest("INVALID_SCOPE", "无效的日志范围："+scope)
+	}
+
+	seasonID := strings.TrimSpace(in.SeasonID)
+	episodeID := strings.TrimSpace(in.EpisodeID)
+	if episodeID != "" {
+		var epSeasonID string
+		if err := s.db.QueryRowContext(ctx, `SELECT season_id FROM episodes WHERE id=? AND work_id=? AND deleted_at IS NULL`, episodeID, workID).Scan(&epSeasonID); err != nil {
+			return nil, ErrNotFound("单集不存在或不属于目标作品")
+		}
+		if seasonID == "" {
+			seasonID = epSeasonID
+		}
+	}
+	if seasonID != "" {
+		var seaExists int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM seasons WHERE id=? AND work_id=? AND deleted_at IS NULL`, seasonID, workID).Scan(&seaExists); err != nil || seaExists == 0 {
+			return nil, ErrNotFound("季不存在或不属于目标作品")
+		}
+	}
+
+	var mfDurMs int64
+	hasMedia := false
+	if episodeID != "" {
+		if s.db.QueryRowContext(ctx, `SELECT duration_ms FROM media_files WHERE episode_id=? AND status='active'`, episodeID).Scan(&mfDurMs) == nil {
+			hasMedia = true
+		}
+	} else if seasonID != "" {
+		var cnt int
+		if s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*), COALESCE(SUM(m.duration_ms),0)
+			FROM media_files m JOIN episodes e ON e.id = m.episode_id
+			WHERE e.season_id=? AND e.deleted_at IS NULL AND m.status='active'`, seasonID).Scan(&cnt, &mfDurMs) == nil && cnt > 0 {
+			hasMedia = true
+		}
+	} else {
+		var cnt int
+		if s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(duration_ms),0) FROM media_files WHERE work_id=? AND status='active'`, workID).Scan(&cnt, &mfDurMs) == nil && cnt > 0 {
+			hasMedia = true
+		}
+	}
+
+	durMin := in.DurationMin
+	isEst := true
+	if durMin <= 0 {
+		if hasMedia && mfDurMs > 0 {
+			durMin = int(math.Round(float64(mfDurMs) / 60000.0))
+			isEst = false
+		} else if workRuntime > 0 {
+			durMin = workRuntime
+		} else {
+			durMin = 120
+		}
+	} else if hasMedia && mfDurMs > 0 {
+		isEst = false
+	}
+
 	sourceType := strings.TrimSpace(in.SourceType)
 	if sourceType != "online" && sourceType != "external" && sourceType != "cinema" && sourceType != "manual" {
 		sourceType = "manual"
@@ -183,7 +221,14 @@ func (s *Store) AddWatchLog(ctx context.Context, in CreateWatchLogInput) (*Watch
 	}
 
 	var prevLogs int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM watch_logs WHERE work_id=? AND scope=?`, workID, scope).Scan(&prevLogs)
+	switch scope {
+	case "episode":
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM watch_logs WHERE work_id=? AND episode_id=?`, workID, episodeID).Scan(&prevLogs)
+	case "season":
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM watch_logs WHERE work_id=? AND season_id=? AND scope='season'`, workID, seasonID).Scan(&prevLogs)
+	default:
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM watch_logs WHERE work_id=? AND scope=?`, workID, scope).Scan(&prevLogs)
+	}
 	roundNum := prevLogs + 1
 	roundLabel := strings.TrimSpace(in.RoundLabel)
 	if roundLabel == "" {
@@ -201,11 +246,11 @@ func (s *Store) AddWatchLog(ctx context.Context, in CreateWatchLogInput) (*Watch
 	now := NowUTC()
 	id := NewID("log_", 6)
 	var seaParam, epParam any
-	if in.SeasonID != "" {
-		seaParam = in.SeasonID
+	if seasonID != "" {
+		seaParam = seasonID
 	}
-	if in.EpisodeID != "" {
-		epParam = in.EpisodeID
+	if episodeID != "" {
+		epParam = episodeID
 	}
 	archInt, estInt := 0, 0
 	if !hasMedia {
@@ -233,13 +278,22 @@ func (s *Store) AddWatchLog(ctx context.Context, in CreateWatchLogInput) (*Watch
 		return nil, err
 	}
 
-	// Keep work status & watch_count in sync for movie/series completion logs
 	if scope == "movie" || scope == "series" {
-		newCount := workWatchCount + 1
+		newCount := workWatchCount
+		if !justCreatedArchive {
+			newCount = workWatchCount + 1
+		}
 		if newCount < roundNum {
 			newCount = roundNum
 		}
 		_, _ = tx.ExecContext(ctx, `UPDATE works SET status='watched', watch_count=?, rating=COALESCE(?, rating), updated_at=? WHERE id=?`, newCount, ratingDB, now, workID)
+	} else if scope == "episode" && episodeID != "" {
+		_, _ = tx.ExecContext(ctx, `UPDATE episodes SET watched=1, watch_count=CASE WHEN watch_count<? THEN ? ELSE watch_count END, updated_at=? WHERE id=?`, roundNum, roundNum, now, episodeID)
+		if seasonID != "" {
+			var seaNum int
+			_ = tx.QueryRowContext(ctx, `SELECT season_number FROM seasons WHERE id=?`, seasonID).Scan(&seaNum)
+			_ = s.recomputeSeriesStatusTx(ctx, tx, workID, seasonID, seaNum, now)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -248,8 +302,8 @@ func (s *Store) AddWatchLog(ctx context.Context, in CreateWatchLogInput) (*Watch
 	return &WatchLogDTO{
 		ID:                 id,
 		WorkID:             workID,
-		SeasonID:           in.SeasonID,
-		EpisodeID:          in.EpisodeID,
+		SeasonID:           seasonID,
+		EpisodeID:          episodeID,
 		Scope:              scope,
 		WorkTitle:          workTitle,
 		WorkYear:           workYear,
@@ -270,14 +324,30 @@ func (s *Store) AddWatchLog(ctx context.Context, in CreateWatchLogInput) (*Watch
 func (s *Store) DeleteWatchLog(ctx context.Context, logID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.ExecContext(ctx, `DELETE FROM watch_logs WHERE id=?`, logID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	defer tx.Rollback()
+
+	var workID, episodeID, scope string
+	err = tx.QueryRowContext(ctx, `SELECT work_id, COALESCE(episode_id,''), scope FROM watch_logs WHERE id=?`, logID).Scan(&workID, &episodeID, &scope)
+	if err == sql.ErrNoRows {
 		return ErrNotFound("观影日志不存在")
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM watch_logs WHERE id=?`, logID); err != nil {
+		return err
+	}
+	now := NowUTC()
+	if scope == "movie" || scope == "series" {
+		_, _ = tx.ExecContext(ctx, `UPDATE works SET watch_count=CASE WHEN watch_count>0 THEN watch_count-1 ELSE 0 END, updated_at=? WHERE id=?`, now, workID)
+	} else if scope == "episode" && episodeID != "" {
+		_, _ = tx.ExecContext(ctx, `UPDATE episodes SET watch_count=CASE WHEN watch_count>0 THEN watch_count-1 ELSE 0 END, updated_at=? WHERE id=?`, now, episodeID)
+	}
+	return tx.Commit()
 }
 
 func (s *Store) GetAnnualReport(ctx context.Context, year int) (*AnnualReportDTO, error) {
@@ -286,9 +356,11 @@ func (s *Store) GetAnnualReport(ctx context.Context, year int) (*AnnualReportDTO
 	}
 	yearStr := strconv.Itoa(year)
 
-	// Available years
 	yrSet := map[int]bool{time.Now().Year(): true, year: true}
-	if rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT substr(watched_date,1,4) FROM watch_logs`); err == nil {
+	if rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT substr(l.watched_date,1,4)
+		FROM watch_logs l JOIN works w ON w.id = l.work_id
+		WHERE w.deleted_at IS NULL`); err == nil {
 		for rows.Next() {
 			var ys string
 			if rows.Scan(&ys) == nil {
@@ -325,6 +397,7 @@ func (s *Store) GetAnnualReport(ctx context.Context, year int) (*AnnualReportDTO
 	var ratingCnt int
 	genreCounts := map[string]int{}
 	genreTotal := 0
+	genreSeenWork := map[string]bool{}
 	workIDsForDirectors := map[string]*float64{}
 
 	for rows.Next() {
@@ -365,18 +438,22 @@ func (s *Store) GetAnnualReport(ctx context.Context, year int) (*AnnualReportDTO
 		if _, seen := workIDsForDirectors[wid]; !seen || rPtr != nil {
 			workIDsForDirectors[wid] = rPtr
 		}
-		for _, g := range unmarshalStringSlice(genresJSON) {
-			genreCounts[g]++
-			genreTotal++
+		if !genreSeenWork[wid] {
+			genreSeenWork[wid] = true
+			for _, g := range unmarshalStringSlice(genresJSON) {
+				genreCounts[g]++
+				genreTotal++
+			}
 		}
 	}
 	rows.Close()
 
-	// Also count watched episodes updated in this year if not already logged per-episode
 	if rep.EpisodesWatched == 0 {
 		_ = s.db.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM episodes
-			WHERE watched=1 AND deleted_at IS NULL AND substr(updated_at,1,4)=?`, yearStr).Scan(&rep.EpisodesWatched)
+			SELECT COUNT(*) FROM episodes e
+			JOIN seasons s ON s.id = e.season_id AND s.deleted_at IS NULL
+			JOIN works w ON w.id = e.work_id AND w.deleted_at IS NULL
+			WHERE e.watched=1 AND e.deleted_at IS NULL AND substr(e.updated_at,1,4)=?`, yearStr).Scan(&rep.EpisodesWatched)
 	}
 
 	rep.TotalHours = int(math.Round(float64(rep.MeasuredMin+rep.EstimatedMin) / 60.0))
@@ -384,23 +461,19 @@ func (s *Store) GetAnnualReport(ctx context.Context, year int) (*AnnualReportDTO
 		rep.AvgRating = math.Round((ratingSum/float64(ratingCnt))*100) / 100
 	}
 
-	// Highlights count & starred highlights in year
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM highlights WHERE deleted_at IS NULL AND substr(created_at,1,4)=?`, yearStr).Scan(&rep.HighlightsCount)
+	_ = s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM highlights h JOIN works w ON w.id = h.work_id
+		WHERE h.deleted_at IS NULL AND w.deleted_at IS NULL AND substr(h.created_at,1,4)=?`, yearStr).Scan(&rep.HighlightsCount)
 	allHl, _ := s.ListHighlights(ctx, "", "", true, "")
 	for _, h := range allHl {
 		if strings.HasPrefix(h.CreatedAt, yearStr) {
 			rep.StarredHighlights = append(rep.StarredHighlights, h)
 		}
 	}
-	if len(rep.StarredHighlights) == 0 && len(allHl) > 0 {
-		if len(allHl) > 6 {
-			rep.StarredHighlights = allHl[:6]
-		} else {
-			rep.StarredHighlights = allHl
-		}
+	if len(rep.StarredHighlights) > 6 {
+		rep.StarredHighlights = rep.StarredHighlights[:6]
 	}
 
-	// Top directors across watched works this year
 	type dirAgg struct {
 		id    string
 		name  string
@@ -455,7 +528,6 @@ func (s *Store) GetAnnualReport(ctx context.Context, year int) (*AnnualReportDTO
 		rep.TopDirectors = rep.TopDirectors[:5]
 	}
 
-	// Genre breakdown
 	for g, c := range genreCounts {
 		pct := 0
 		if genreTotal > 0 {

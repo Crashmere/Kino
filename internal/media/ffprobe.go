@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -113,9 +114,11 @@ func ProbeMedia(ctx context.Context, absPath string) (*ProbeResult, error) {
 		"-show_chapters",
 		absPath,
 	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("ffprobe failed: %w", err)
+		return nil, fmt.Errorf("ffprobe failed: %s (%w)", strings.TrimSpace(stderr.String()), err)
 	}
 	var raw ffprobeJSON
 	if err := json.Unmarshal(out, &raw); err != nil {
@@ -243,19 +246,17 @@ func detectHDR(transfer, primaries string, sideData []struct {
 	SideDataType string `json:"side_data_type"`
 }) string {
 	for _, sd := range sideData {
-		if strings.Contains(strings.ToLower(sd.SideDataType), "dovi") || strings.Contains(strings.ToLower(sd.SideDataType), "dolby vision") {
+		low := strings.ToLower(sd.SideDataType)
+		if strings.Contains(low, "dovi") || strings.Contains(low, "dolby vision") {
 			return "dv"
 		}
 	}
-	tr := strings.ToLower(transfer)
+	tr := strings.ToLower(strings.TrimSpace(transfer))
 	if tr == "smpte2084" {
 		return "hdr10"
 	}
 	if tr == "arib-std-b67" {
 		return "hlg"
-	}
-	if strings.ToLower(primaries) == "bt2020" && tr != "" && tr != "bt709" {
-		return "hdr10"
 	}
 	return "sdr"
 }

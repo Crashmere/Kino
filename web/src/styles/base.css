@@ -4,11 +4,10 @@
   box-sizing: border-box;
 }
 
-/* Global Web Keyboard & Focus Policy: suppress focus-only outlines/rings while keeping carets & selection */
+/* Global Web Keyboard & Focus Policy: suppress focus-only outlines/rings while keeping carets & business selection rings */
 *:focus,
 *:focus-visible {
   outline: none !important;
-  box-shadow: none !important;
 }
 
 html {

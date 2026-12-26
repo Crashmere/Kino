@@ -23,10 +23,13 @@ export function HighlightsView() {
   const [stitchWorkId, setStitchWorkId] = useState<string | null>(null);
 
   const inspected = highlights.find((h) => h.id === inspectId) ?? null;
+  const inspectedSameWorkCount = inspected
+    ? highlights.filter((h) => h.workId === inspected.workId).length
+    : 0;
 
   const allTags = useMemo(() => {
     const set = new Set<string>();
-    highlights.forEach((h) => h.tags.forEach((t) => set.add(t)));
+    highlights.forEach((h) => (h.tags ?? []).forEach((t) => set.add(t)));
     return ['all', ...set];
   }, [highlights]);
 
@@ -34,7 +37,7 @@ export function HighlightsView() {
     const q = query.trim().toLowerCase();
     return highlights.filter((h) => {
       if (starOnly && !h.starred) return false;
-      if (activeTag !== 'all' && !h.tags.includes(activeTag)) return false;
+      if (activeTag !== 'all' && !(h.tags ?? []).includes(activeTag)) return false;
       if (
         q &&
         !(
@@ -231,7 +234,7 @@ export function HighlightsView() {
             </div>
 
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              {inspected.tags.map((t) => (
+              {(inspected.tags ?? []).map((t) => (
                 <span key={t} style={{ padding: '4px 10px', borderRadius: 999, background: 'var(--k-surface-2)', fontSize: 12, color: 'var(--k-text-2)' }}>#{t}</span>
               ))}
             </div>
@@ -262,13 +265,19 @@ export function HighlightsView() {
                 <button
                   type="button"
                   className="k-btn-glass motion-press"
+                  disabled={inspectedSameWorkCount < 2}
+                  title={inspectedSameWorkCount < 2 ? '至少需要 2 条高光才可拼图' : undefined}
                   onClick={() => {
+                    if (inspectedSameWorkCount < 2) {
+                      notify('至少需要 2 条高光才可拼图');
+                      return;
+                    }
                     const wid = inspected.workId;
                     setInspectId(null);
                     setStitchWorkId(wid);
                   }}
                 >
-                  <Sparkles size={13} /> 同片拼长图
+                  <Sparkles size={13} /> {inspectedSameWorkCount < 2 ? '同片拼长图 (需≥2条)' : '同片拼长图'}
                 </button>
               </div>
             </div>

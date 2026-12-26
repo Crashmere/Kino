@@ -2,6 +2,7 @@ package media
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -27,7 +28,16 @@ type ExportParams struct {
 
 // RunOfflineExport transcodes a lightweight +faststart MP4 on RTX 3070 (with CPU fallback)
 // using background GPU slot that yields to live playback.
-func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, gpu *GPUManager, jobID string, p ExportParams) error {
+func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, gpu *GPUManager, jobID string, p ExportParams) (retErr error) {
+	// Ensure export_artifacts never remains permanently stuck in 'encoding' on any error or cancellation.
+	defer func() {
+		if retErr != nil {
+			finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, _ = st.DB().ExecContext(finCtx, `UPDATE export_artifacts SET status='failed' WHERE id=?`, p.ExportID)
+		}
+	}()
+
 	rec, err := st.GetMediaRecord(ctx, p.MediaFileID)
 	if err != nil {
 		return err
@@ -47,10 +57,46 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 
 	var subRec *store.SubtitleRecord
 	if p.SubtitleID != "" {
-		subRec, _ = st.GetSubtitleRecord(ctx, p.SubtitleID)
+		subRec, err = st.GetSubtitleRecord(ctx, p.SubtitleID)
+		if err != nil {
+			return err
+		}
 	}
 
-	encode := func(useGPU bool) error {
+	isBitmapSub := subRec != nil && (subRec.Format == "PGS" || subRec.Format == "VOBSUB")
+	if p.SubMode == "soft" && isBitmapSub {
+		return fmt.Errorf("MP4 软字幕不支持图形字幕 (%s)，请改用硬烧字幕或选择文本字幕", subRec.Format)
+	}
+
+	// Stage flat fontsdir for libass when burning text subtitles
+	var flatFonts string
+	if p.SubMode == "burn" && subRec != nil && !isBitmapSub && subRec.AbsPath != "" {
+		var cleanupFonts func()
+		flatFonts, cleanupFonts, _ = StageFlatFontDir(cfg.FontsDir(), rec.WorkID)
+		defer cleanupFonts()
+	}
+
+	// If burning text subtitle with non-zero offsetMs, write a shifted temp VTT so offset is honored
+	burnSubPath := ""
+	burnSubFormat := ""
+	if p.SubMode == "burn" && subRec != nil && !isBitmapSub && subRec.AbsPath != "" {
+		burnSubPath = subRec.AbsPath
+		burnSubFormat = subRec.Format
+		if subRec.OffsetMs != 0 {
+			if raw, rErr := os.ReadFile(subRec.AbsPath); rErr == nil {
+				cues := ParseCues(raw, subRec.Format)
+				vtt := ToWebVTT(cues, float64(subRec.OffsetMs)/1000.0)
+				shiftedPath := tmpAbs + ".sub.vtt"
+				if wErr := os.WriteFile(shiftedPath, []byte(vtt), 0o644); wErr == nil {
+					defer os.Remove(shiftedPath)
+					burnSubPath = shiftedPath
+					burnSubFormat = "VTT"
+				}
+			}
+		}
+	}
+
+	encode := func(useGPU bool, hdrFallback bool) error {
 		args := []string{"-y", "-v", "error", "-progress", "pipe:1", "-nostats"}
 		if useGPU && rec.HDRType == "sdr" && p.SubMode != "burn" {
 			args = append(args, "-hwaccel", "cuda")
@@ -59,40 +105,58 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 
 		softSubInputIdx := -1
 		if p.SubMode == "soft" && subRec != nil && subRec.AbsPath != "" {
+			if subRec.OffsetMs != 0 {
+				args = append(args, "-itsoffset", fmt.Sprintf("%.3f", float64(subRec.OffsetMs)/1000.0))
+			}
 			args = append(args, "-i", subRec.AbsPath)
 			softSubInputIdx = 1
 		}
 
+		audioMap := "0:a:0?"
+		if p.AudioStream >= 0 {
+			audioMap = fmt.Sprintf("0:%d", p.AudioStream)
+		}
+
 		var filters []string
-		if rec.HDRType != "sdr" {
-			filters = append(filters, "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+		if rec.HDRType != "" && rec.HDRType != "sdr" {
+			filters = append(filters, HDRToneMapFilter(rec.HDRType, hdrFallback))
 		}
 		if p.TargetHeight > 0 {
 			filters = append(filters, fmt.Sprintf("scale=-2:min(ih\\,%d)", p.TargetHeight))
 		}
-		if p.SubMode == "burn" && subRec != nil && subRec.AbsPath != "" {
-			esc := escapeFFmpegFilterPath(subRec.AbsPath)
-			fDir := escapeFFmpegFilterPath(cfg.FontsDir())
-			if subRec.Format == "ASS" || subRec.Format == "SSA" {
-				filters = append(filters, fmt.Sprintf("ass='%s':fontsdir='%s'", esc, fDir))
-			} else {
-				filters = append(filters, fmt.Sprintf("subtitles='%s':fontsdir='%s'", esc, fDir))
-			}
-		}
 
-		args = append(args, "-map", "0:v:0")
-		if p.AudioStream >= 0 {
-			args = append(args, "-map", fmt.Sprintf("0:%d", p.AudioStream))
+		if p.SubMode == "burn" && isBitmapSub && subRec.StreamIndex >= 0 {
+			// Scale bitmap subtitle to match base video dimensions before overlay
+			baseChain := "[0:v:0]"
+			if len(filters) > 0 {
+				baseChain += strings.Join(filters, ",") + "[base];"
+			} else {
+				baseChain += "copy[base];"
+			}
+			fc := fmt.Sprintf("%s[0:%d][base]scale2ref[sub][base2];[base2][sub]overlay=eof_action=pass,format=yuv420p[vout]", baseChain, subRec.StreamIndex)
+			args = append(args, "-filter_complex", fc, "-map", "[vout]", "-map", audioMap)
 		} else {
-			args = append(args, "-map", "0:a:0?")
+			if p.SubMode == "burn" && burnSubPath != "" {
+				esc := escapeFFmpegFilterPath(burnSubPath)
+				fOpt := ""
+				if flatFonts != "" {
+					fOpt = ":fontsdir=" + escapeFFmpegFilterPath(flatFonts)
+				}
+				if burnSubFormat == "ASS" || burnSubFormat == "SSA" {
+					filters = append(filters, fmt.Sprintf("ass=filename=%s%s", esc, fOpt))
+				} else {
+					filters = append(filters, fmt.Sprintf("subtitles=filename=%s%s", esc, fOpt))
+				}
+			}
+			args = append(args, "-map", "0:v:0", "-map", audioMap)
+			if softSubInputIdx >= 0 {
+				args = append(args, "-map", fmt.Sprintf("%d:0", softSubInputIdx), "-c:s", "mov_text")
+			}
+			if len(filters) > 0 {
+				args = append(args, "-vf", strings.Join(filters, ","))
+			}
+			args = append(args, "-pix_fmt", "yuv420p")
 		}
-		if softSubInputIdx >= 0 {
-			args = append(args, "-map", fmt.Sprintf("%d:0", softSubInputIdx), "-c:s", "mov_text")
-		}
-		if len(filters) > 0 {
-			args = append(args, "-vf", strings.Join(filters, ","))
-		}
-		args = append(args, "-pix_fmt", "yuv420p")
 
 		kbps := p.TargetKbps
 		if kbps <= 0 {
@@ -123,6 +187,8 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 			"CUDA_CACHE_PATH="+cfg.CUDADir(),
 			"CUDA_CACHE_MAXSIZE=33554432",
 		)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return err
@@ -155,15 +221,32 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 				}
 			}
 		}
-		return cmd.Wait()
+		if err := cmd.Wait(); err != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if len(msg) > 400 {
+				msg = msg[len(msg)-400:]
+			}
+			if msg != "" {
+				return fmt.Errorf("%s (%w)", msg, err)
+			}
+			return err
+		}
+		return nil
 	}
 
 	st.UpdateJobProgress(ctx, jobID, 2, "RTX 3070 开始压制")
-	if err := encode(true); err != nil {
+	err = encode(true, false)
+	if err != nil && rec.HDRType != "" && rec.HDRType != "sdr" {
+		err = encode(true, true)
+	}
+	if err != nil {
 		st.UpdateJobProgress(ctx, jobID, 5, "NVENC 不支持当前规格，自动切入 CPU 回退")
-		if err2 := encode(false); err2 != nil {
-			_, _ = st.DB().ExecContext(ctx, `UPDATE export_artifacts SET status='failed' WHERE id=?`, p.ExportID)
-			return err2
+		err = encode(false, false)
+		if err != nil && rec.HDRType != "" && rec.HDRType != "sdr" {
+			err = encode(false, true)
+		}
+		if err != nil {
+			return err
 		}
 	}
 
@@ -174,17 +257,19 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 	if err := os.Rename(tmpAbs, outAbs); err != nil {
 		return err
 	}
-	_, _ = st.DB().ExecContext(ctx, `UPDATE export_artifacts SET status='ready', size_bytes=?, rel_path=?, last_accessed_at=? WHERE id=?`,
-		info.Size(), outRel, store.NowUTC(), p.ExportID)
+	finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := st.DB().ExecContext(finCtx, `UPDATE export_artifacts SET status='ready', size_bytes=?, rel_path=?, last_accessed_at=? WHERE id=?`,
+		info.Size(), outRel, store.NowUTC(), p.ExportID); err != nil {
+		return err
+	}
 
-	// Enforce export TTL and quota LRU
-	CleanupExportsLRU(ctx, cfg, st)
+	CleanupExportsLRU(finCtx, cfg, st)
 	return nil
 }
 
 func CleanupExportsLRU(ctx context.Context, cfg config.Config, st *store.Store) {
 	now := store.NowUTC()
-	// 1. Expired exports
 	if rows, err := st.DB().QueryContext(ctx, `SELECT id, rel_path FROM export_artifacts WHERE status='ready' AND expires_at <= ?`, now); err == nil {
 		type pair struct{ id, rel string }
 		var exp []pair
@@ -201,7 +286,6 @@ func CleanupExportsLRU(ctx context.Context, cfg config.Config, st *store.Store) 
 		}
 	}
 
-	// 2. Quota LRU eviction
 	quotaGB := st.GetIntSetting(ctx, "export_cache_quota_gb", 40)
 	quotaBytes := int64(quotaGB) * 1024 * 1024 * 1024
 	if rows, err := st.DB().QueryContext(ctx, `SELECT id, rel_path, size_bytes FROM export_artifacts WHERE status='ready' ORDER BY last_accessed_at ASC`); err == nil {

@@ -2,27 +2,37 @@ package integrate
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"mime/multipart"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/Crashmere/Kino/internal/config"
 	"github.com/Crashmere/Kino/internal/store"
 )
 
-var loopbackClient = &http.Client{
-	Timeout: 15 * time.Second,
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
+func sanitizeMarkdownAlt(s string) string {
+	r := strings.NewReplacer("[", "(", "]", ")", "\r\n", " ", "\n", " ", "\r", " ")
+	return strings.TrimSpace(r.Replace(s))
+}
+
+func formatBlockquote(s string, italic bool) string {
+	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), "\n")
+	var b strings.Builder
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if italic {
+			fmt.Fprintf(&b, "> *%s*\n", l)
+		} else {
+			fmt.Fprintf(&b, "> %s\n", l)
+		}
+	}
+	return b.String()
 }
 
 func BuildWorkMarkdown(ctx context.Context, st *store.Store, workID string) (title string, md string, images map[string]string, err error) {
@@ -95,13 +105,17 @@ func BuildWorkMarkdown(ctx context.Context, st *store.Store, workID string) (tit
 			}
 			fmt.Fprintf(&b, "### %s%s\n\n", ts, epPart)
 			if _, ok := images[imgName]; ok {
-				fmt.Fprintf(&b, "![%s](images/%s)\n\n", h.QuoteZh, imgName)
+				alt := sanitizeMarkdownAlt(h.QuoteZh)
+				if alt == "" {
+					alt = ts
+				}
+				fmt.Fprintf(&b, "![%s](images/%s)\n\n", alt, imgName)
 			}
 			if h.QuoteZh != "" {
-				fmt.Fprintf(&b, "> %s\n", h.QuoteZh)
+				b.WriteString(formatBlockquote(h.QuoteZh, false))
 			}
 			if h.QuoteEn != "" {
-				fmt.Fprintf(&b, "> *%s*\n", h.QuoteEn)
+				b.WriteString(formatBlockquote(h.QuoteEn, true))
 			}
 			if h.Note != "" {
 				fmt.Fprintf(&b, "\n%s\n", h.Note)
@@ -123,7 +137,9 @@ func WriteWorkMarkdownZIP(ctx context.Context, st *store.Store, workID string, w
 	if err != nil {
 		return "", err
 	}
-	_, _ = mdFile.Write([]byte(md))
+	if _, err := mdFile.Write([]byte(md)); err != nil {
+		return "", err
+	}
 
 	for name, absPath := range images {
 		raw, err := os.ReadFile(absPath)
@@ -142,81 +158,19 @@ func WriteWorkMarkdownZIP(ctx context.Context, st *store.Store, workID string, w
 	return title, nil
 }
 
-// PushToCurio posts a still or stitched strip over nas loopback when KINO_CURIO_URL is configured.
-// Returns available=false when unconfigured or unreachable so callers degrade silently to local download.
-func PushToCurio(ctx context.Context, cfg config.Config, absImgPath, title, sourceNote string) (ok bool, detail string) {
-	base := strings.TrimRight(strings.TrimSpace(cfg.CurioURL), "/")
-	if base == "" {
-		return false, "未配置 KINO_CURIO_URL，已降级为本地下载"
-	}
-	raw, err := os.ReadFile(absImgPath)
-	if err != nil {
-		return false, "读取图片失败"
-	}
-
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	fw, err := mw.CreateFormFile("file", filepath.Base(absImgPath))
-	if err != nil {
-		return false, err.Error()
-	}
-	_, _ = fw.Write(raw)
-	_ = mw.WriteField("title", title)
-	_ = mw.WriteField("source", sourceNote)
-	_ = mw.Close()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/integrations/kino", &body)
-	if err != nil {
-		return false, err.Error()
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := loopbackClient.Do(req)
-	if err != nil {
-		return false, "本机 Curio 不可达，已静默降级为本地下载"
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return true, "已通过 nas 回环转存至 Curio"
-	}
-	return false, fmt.Sprintf("本机 Curio 返回状态 %d，已静默降级为本地下载", resp.StatusCode)
+// PushToCurio is intentionally disabled until Curio's chunked upload protocol is wired;
+// callers degrade cleanly to local image download.
+func PushToCurio(_ context.Context, _ config.Config, _, _, _ string) (ok bool, detail string) {
+	return false, "当前版本暂未接入 Curio 推送协议，已降级为本地下载"
 }
 
-// PushMarkdownToYuyan creates a draft note on local Yuyan over nas loopback when KINO_YUYAN_URL is configured.
-func PushMarkdownToYuyan(ctx context.Context, cfg config.Config, st *store.Store, workID string) (ok bool, detail string, docURL string) {
-	base := strings.TrimRight(strings.TrimSpace(cfg.YuyanURL), "/")
-	if base == "" {
-		return false, "未配置 KINO_YUYAN_URL，已降级为本地 Markdown 下载", ""
-	}
-	title, md, _, err := BuildWorkMarkdown(ctx, st, workID)
-	if err != nil {
+// PushMarkdownToYuyan is intentionally disabled until Yuyan's structured AST doc protocol is wired;
+// callers degrade cleanly to local Markdown ZIP download.
+func PushMarkdownToYuyan(ctx context.Context, _ config.Config, st *store.Store, workID string) (ok bool, detail string, docURL string) {
+	if _, err := st.GetWorkDetail(ctx, workID); err != nil {
 		return false, err.Error(), ""
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"title":   "观影笔记 · " + title,
-		"content": md,
-		"draft":   true,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/docs", bytes.NewReader(payload))
-	if err != nil {
-		return false, err.Error(), ""
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := loopbackClient.Do(req)
-	if err != nil {
-		return false, "本机 Yuyan 不可达，已静默降级为本地下载", ""
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		var out struct {
-			ID string `json:"id"`
-		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out)
-		if out.ID != "" {
-			return true, "已通过 nas 回环发送到 Yuyan 草稿", "/yuyan/docs/" + out.ID
-		}
-		return true, "已通过 nas 回环发送到 Yuyan 草稿", "/yuyan/"
-	}
-	return false, fmt.Sprintf("本机 Yuyan 返回状态 %d，已静默降级为本地下载", resp.StatusCode), ""
+	return false, "当前版本暂未接入 Yuyan 文档推送协议，已降级为本地 Markdown ZIP 下载", ""
 }
 
 func fmtClock(sec int) string {

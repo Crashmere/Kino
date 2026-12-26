@@ -99,6 +99,23 @@ export interface ChunkUploadOptions {
   onProgress?: (info: { uploadedBytes: number; totalBytes: number; pct: number; speedMBps: number; stage: string }) => void;
 }
 
+async function updateHasherCooperative(
+  hasher: StreamingSHA256,
+  data: Uint8Array,
+  signal?: AbortSignal,
+): Promise<void> {
+  const step = 2 * 1024 * 1024;
+  let chunkCount = 0;
+  for (let off = 0; off < data.length; off += step) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    hasher.update(data.subarray(off, Math.min(data.length, off + step)));
+    chunkCount += 1;
+    if (chunkCount % 4 === 0 && off + step < data.length) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+}
+
 export async function uploadFileResumable(opts: ChunkUploadOptions): Promise<{
   workId: string;
   mediaFileId: string;
@@ -106,127 +123,165 @@ export async function uploadFileResumable(opts: ChunkUploadOptions): Promise<{
 }> {
   const { file, targetWorkId, targetEpisodeId, mode = targetWorkId ? 'bind' : 'create', signal, onProgress } = opts;
   const chunkSize = Math.min(128 * 1024 * 1024, Math.max(8 * 1024 * 1024, opts.chunkSizeBytes ?? 64 * 1024 * 1024));
-  const storageKey = `kino_upload_${file.name}_${file.size}_${file.lastModified}`;
+  const storageKey = `kino_upload_${file.name}_${file.size}_${file.lastModified}_${targetWorkId || 'new'}_${targetEpisodeId || ''}_${mode}`;
 
-  let uploadId = '';
-  let offset = 0;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  // Attempt resume from authoritative server offset if an unfinished session exists
-  const savedId = localStorage.getItem(storageKey);
-  if (savedId) {
-    try {
-      const head = await fetch(`${API_PREFIX}/api/uploads/${encodeURIComponent(savedId)}`, {
-        method: 'HEAD',
+    let uploadId = '';
+    let offset = 0;
+
+    // Attempt resume from authoritative server offset if an unfinished session exists
+    const savedId = attempt === 0 ? localStorage.getItem(storageKey) : null;
+    if (savedId) {
+      try {
+        const head = await fetch(`${API_PREFIX}/api/uploads/${encodeURIComponent(savedId)}`, {
+          method: 'HEAD',
+          credentials: 'same-origin',
+          signal,
+        });
+        if (head.ok) {
+          const srvOff = Number(head.headers.get('Upload-Offset') ?? '0');
+          if (Number.isFinite(srvOff) && srvOff >= 0 && srvOff <= file.size) {
+            uploadId = savedId;
+            offset = srvOff;
+          } else {
+            localStorage.removeItem(storageKey);
+          }
+        } else {
+          localStorage.removeItem(storageKey);
+        }
+      } catch (e) {
+        if (signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        localStorage.removeItem(storageKey);
+      }
+    }
+
+    if (!uploadId) {
+      const createResp = await fetch(`${API_PREFIX}/api/uploads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
         signal,
+        body: JSON.stringify({
+          filename: file.name,
+          expectedSize: file.size,
+          chunkSize,
+          purpose: mode === 'replace' ? 'media_replace' : 'media_import',
+          targetWorkId,
+          targetEpisodeId,
+        }),
       });
-      if (head.ok) {
-        const srvOff = Number(head.headers.get('Upload-Offset') ?? '0');
-        if (Number.isFinite(srvOff) && srvOff >= 0 && srvOff <= file.size) {
-          uploadId = savedId;
-          offset = srvOff;
+      if (!createResp.ok) {
+        const err = await createResp.json().catch(() => null);
+        throw new Error(err?.error?.message ?? `创建上传会话失败 (${createResp.status})`);
+      }
+      const created = await createResp.json();
+      uploadId = created.uploadId;
+      offset = created.offset ?? 0;
+      localStorage.setItem(storageKey, uploadId);
+    }
+
+    // Hash any already-uploaded prefix incrementally so final SHA-256 verification always matches complete file
+    const hasher = new StreamingSHA256();
+    if (offset > 0) {
+      onProgress?.({ uploadedBytes: offset, totalBytes: file.size, pct: Math.round((offset / Math.max(1, file.size)) * 100), speedMBps: 0, stage: '从权威偏移恢复续传…' });
+      const hashSliceSize = 8 * 1024 * 1024;
+      let slices = 0;
+      for (let pos = 0; pos < offset; pos += hashSliceSize) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const end = Math.min(offset, pos + hashSliceSize);
+        const buf = new Uint8Array(await file.slice(pos, end).arrayBuffer());
+        await updateHasherCooperative(hasher, buf, signal);
+        slices += 1;
+        if (slices % 2 === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
         }
       }
-    } catch {
-      // Ignore stale session
     }
-  }
 
-  if (!uploadId) {
-    const createResp = await fetch(`${API_PREFIX}/api/uploads`, {
+    const startedAt = performance.now();
+    const bytesAtStart = offset;
+    let shouldRestartFresh = false;
+
+    while (offset < file.size) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const end = Math.min(file.size, offset + chunkSize);
+      const slice = file.slice(offset, end);
+      const arr = new Uint8Array(await slice.arrayBuffer());
+      await updateHasherCooperative(hasher, arr, signal);
+
+      const patchResp = await fetch(`${API_PREFIX}/api/uploads/${encodeURIComponent(uploadId)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Upload-Offset': String(offset),
+        },
+        credentials: 'same-origin',
+        signal,
+        body: arr,
+      });
+      if (!patchResp.ok) {
+        const err = await patchResp.json().catch(() => null);
+        const code = err?.error?.code;
+        if (
+          attempt === 0 &&
+          (patchResp.status === 404 ||
+            patchResp.status === 410 ||
+            (patchResp.status === 409 && code === 'UPLOAD_CLOSED'))
+        ) {
+          localStorage.removeItem(storageKey);
+          shouldRestartFresh = true;
+          break;
+        }
+        throw new Error(err?.error?.message ?? `分片上传失败 (${patchResp.status})`);
+      }
+      const nextOffset = Number(patchResp.headers.get('Upload-Offset') ?? end);
+      offset = Number.isFinite(nextOffset) ? nextOffset : end;
+
+      const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
+      const speedMBps = ((offset - bytesAtStart) / (1024 * 1024)) / elapsedSec;
+      onProgress?.({
+        uploadedBytes: offset,
+        totalBytes: file.size,
+        pct: Math.min(99, Math.round((offset / Math.max(1, file.size)) * 100)),
+        speedMBps,
+        stage: `分片传输中 (${(chunkSize / (1024 * 1024)).toFixed(0)} MiB/片)`,
+      });
+    }
+
+    if (shouldRestartFresh) {
+      continue;
+    }
+
+    onProgress?.({ uploadedBytes: file.size, totalBytes: file.size, pct: 99, speedMBps: 0, stage: '服务端正在校验完整 SHA-256 并归档…' });
+    const sha256 = hasher.digestHex();
+    const completeResp = await fetch(`${API_PREFIX}/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
       signal,
       body: JSON.stringify({
-        filename: file.name,
-        expectedSize: file.size,
-        chunkSize,
-        purpose: mode === 'replace' ? 'media_replace' : 'media_import',
-        targetWorkId,
-        targetEpisodeId,
+        sha256,
+        mode,
+        workId: targetWorkId,
+        episodeId: targetEpisodeId,
       }),
     });
-    if (!createResp.ok) {
-      const err = await createResp.json().catch(() => null);
-      throw new Error(err?.error?.message ?? `创建上传会话失败 (${createResp.status})`);
+    if (!completeResp.ok) {
+      const err = await completeResp.json().catch(() => null);
+      if (attempt === 0 && (completeResp.status === 404 || completeResp.status === 410 || (completeResp.status === 409 && err?.error?.code === 'UPLOAD_CLOSED'))) {
+        localStorage.removeItem(storageKey);
+        continue;
+      }
+      throw new Error(err?.error?.message ?? `完成发布校验失败 (${completeResp.status})`);
     }
-    const created = await createResp.json();
-    uploadId = created.uploadId;
-    offset = created.offset ?? 0;
-    localStorage.setItem(storageKey, uploadId);
+    localStorage.removeItem(storageKey);
+    onProgress?.({ uploadedBytes: file.size, totalBytes: file.size, pct: 100, speedMBps: 0, stage: '完成' });
+    return await completeResp.json();
   }
 
-  // Hash any already-uploaded prefix incrementally so final SHA-256 verification always matches complete file
-  const hasher = new StreamingSHA256();
-  if (offset > 0) {
-    onProgress?.({ uploadedBytes: offset, totalBytes: file.size, pct: Math.round((offset / Math.max(1, file.size)) * 100), speedMBps: 0, stage: '从权威偏移恢复续传…' });
-    const hashSliceSize = 8 * 1024 * 1024;
-    for (let pos = 0; pos < offset; pos += hashSliceSize) {
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const end = Math.min(offset, pos + hashSliceSize);
-      const buf = new Uint8Array(await file.slice(pos, end).arrayBuffer());
-      hasher.update(buf);
-    }
-  }
-
-  const startedAt = performance.now();
-  const bytesAtStart = offset;
-
-  while (offset < file.size) {
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const end = Math.min(file.size, offset + chunkSize);
-    const slice = file.slice(offset, end);
-    const arr = new Uint8Array(await slice.arrayBuffer());
-    hasher.update(arr);
-
-    const patchResp = await fetch(`${API_PREFIX}/api/uploads/${encodeURIComponent(uploadId)}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'Upload-Offset': String(offset),
-      },
-      credentials: 'same-origin',
-      signal,
-      body: arr,
-    });
-    if (!patchResp.ok) {
-      const err = await patchResp.json().catch(() => null);
-      throw new Error(err?.error?.message ?? `分片上传失败 (${patchResp.status})`);
-    }
-    const nextOffset = Number(patchResp.headers.get('Upload-Offset') ?? end);
-    offset = Number.isFinite(nextOffset) ? nextOffset : end;
-
-    const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
-    const speedMBps = ((offset - bytesAtStart) / (1024 * 1024)) / elapsedSec;
-    onProgress?.({
-      uploadedBytes: offset,
-      totalBytes: file.size,
-      pct: Math.min(99, Math.round((offset / Math.max(1, file.size)) * 100)),
-      speedMBps,
-      stage: `分片传输中 (${(chunkSize / (1024 * 1024)).toFixed(0)} MiB/片)`,
-    });
-  }
-
-  onProgress?.({ uploadedBytes: file.size, totalBytes: file.size, pct: 99, speedMBps: 0, stage: '服务端正在校验完整 SHA-256 并归档…' });
-  const sha256 = hasher.digestHex();
-  const completeResp = await fetch(`${API_PREFIX}/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'same-origin',
-    signal,
-    body: JSON.stringify({
-      sha256,
-      mode,
-      workId: targetWorkId,
-      episodeId: targetEpisodeId,
-    }),
-  });
-  if (!completeResp.ok) {
-    const err = await completeResp.json().catch(() => null);
-    throw new Error(err?.error?.message ?? `完成发布校验失败 (${completeResp.status})`);
-  }
-  localStorage.removeItem(storageKey);
-  onProgress?.({ uploadedBytes: file.size, totalBytes: file.size, pct: 100, speedMBps: 0, stage: '完成' });
-  return await completeResp.json();
+  throw new Error('分片上传重试后仍未能完成');
 }

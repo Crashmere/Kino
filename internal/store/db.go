@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 
@@ -36,6 +37,21 @@ func Open(cfg config.Config) (*Store, error) {
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
 	}
 	return s, nil
+}
+
+// OpenReadOnly opens an existing SQLite database without creating directories or running migrations.
+func OpenReadOnly(cfg config.Config) (*Store, error) {
+	if _, err := os.Stat(cfg.DBPath()); err != nil {
+		return nil, fmt.Errorf("database file not found at %s: %w", cfg.DBPath(), err)
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)", cfg.DBPath())
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite read-only: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return &Store{cfg: cfg, db: db}, nil
 }
 
 func (s *Store) Close() error          { return s.db.Close() }
@@ -96,6 +112,24 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("apply schema v1: %w", err)
 		}
 		if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?)`, NowUTC()); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		current = 1
+	}
+	if current < 2 {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_media_sha256; CREATE UNIQUE INDEX IF NOT EXISTS idx_media_sha256 ON media_files(sha256) WHERE status = 'active';`); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("apply schema v2: %w", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?)`, NowUTC()); err != nil {
 			tx.Rollback()
 			return err
 		}
@@ -269,7 +303,7 @@ CREATE TABLE media_files (
 );
 CREATE UNIQUE INDEX idx_media_movie_active   ON media_files(work_id)    WHERE episode_id IS NULL AND status = 'active';
 CREATE UNIQUE INDEX idx_media_episode_active ON media_files(episode_id) WHERE episode_id IS NOT NULL AND status = 'active';
-CREATE UNIQUE INDEX idx_media_sha256         ON media_files(sha256);
+CREATE UNIQUE INDEX idx_media_sha256         ON media_files(sha256) WHERE status = 'active';
 
 CREATE TABLE media_audio_tracks (
   id             TEXT PRIMARY KEY,

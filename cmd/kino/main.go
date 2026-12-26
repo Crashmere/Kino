@@ -24,7 +24,7 @@ import (
 	"github.com/Crashmere/Kino/web"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 func envOr(name, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
@@ -71,13 +71,12 @@ func run() error {
 		Version:     version,
 	}
 
-	st, err := store.Open(cfg)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-
 	if cmd == "check" {
+		st, err := store.OpenReadOnly(cfg)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		res, err := st.Check(ctx, *full)
@@ -91,6 +90,12 @@ func run() error {
 		return fmt.Errorf("unknown command: %s", cmd)
 	}
 
+	st, err := store.Open(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
 	assets, err := fs.Sub(web.Files, "dist")
 	if err != nil {
 		return err
@@ -100,7 +105,7 @@ func run() error {
 	gpuMgr := media.NewGPUManager(gpuSlots)
 	hlsMgr := media.NewHLSManager(cfg, st, gpuMgr)
 	ingSvc := ingest.NewService(cfg, st)
-	jobRunner := jobs.NewRunner(cfg, st, ingSvc, gpuMgr)
+	jobRunner := jobs.NewRunner(cfg, st, ingSvc, gpuMgr, hlsMgr)
 	jobRunner.Start()
 
 	handler := server.NewHandler(cfg, st, ingSvc, hlsMgr, gpuMgr, assets)
@@ -130,10 +135,11 @@ func run() error {
 		return err
 	case sig := <-sigCh:
 		log.Printf("[kino] received %s, shutting down cleanly...", sig)
-		hlsMgr.Shutdown()
-		jobRunner.Stop()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		return srv.Shutdown(ctx)
+		shutdownErr := srv.Shutdown(ctx)
+		hlsMgr.Shutdown()
+		jobRunner.Stop()
+		return shutdownErr
 	}
 }

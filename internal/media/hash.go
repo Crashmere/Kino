@@ -11,25 +11,26 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"unicode"
 )
 
 var unsafeNameRe = regexp.MustCompile(`[^a-zA-Z0-9._\-\p{Han}\p{Hiragana}\p{Katakana}]+`)
 
 func SanitizeFilename(name string) string {
 	base := filepath.Base(strings.TrimSpace(name))
-	if base == "" || base == "." || base == "/" {
+	var b strings.Builder
+	for _, r := range base {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '_' || r == '-' || r == '(' || r == ')' || r == '[' || r == ']' || r == ' ' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('_')
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	if s == "" || s == "." || s == ".." {
 		return "media.bin"
 	}
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	stem = strings.Trim(unsafeNameRe.ReplaceAllString(stem, "_"), "_")
-	if stem == "" {
-		stem = "file"
-	}
-	if len([]rune(stem)) > 80 {
-		stem = string([]rune(stem)[:80])
-	}
-	return stem + strings.ToLower(ext)
+	return s
 }
 
 func SameFilesystem(pathA, pathB string) bool {
@@ -37,14 +38,17 @@ func SameFilesystem(pathA, pathB string) bool {
 	if err := syscall.Stat(pathA, &stA); err != nil {
 		return false
 	}
-	checkB := pathB
-	if _, err := os.Stat(checkB); err != nil {
-		checkB = filepath.Dir(pathB)
+	checkB := filepath.Clean(pathB)
+	for {
+		if err := syscall.Stat(checkB, &stB); err == nil {
+			return stA.Dev == stB.Dev
+		}
+		parent := filepath.Dir(checkB)
+		if parent == checkB {
+			return false
+		}
+		checkB = parent
 	}
-	if err := syscall.Stat(checkB, &stB); err != nil {
-		return false
-	}
-	return stA.Dev == stB.Dev
 }
 
 // CopyAndHash streams src to dst atomically while computing SHA-256, leaving src untouched (read-only safe for USB drives).

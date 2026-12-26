@@ -12,7 +12,7 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { kinoApi } from '../api/client';
+import { API_PREFIX, kinoApi } from '../api/client';
 import { AnchoredPopover } from '../components/AnchoredPopover';
 import { DialogueStitchDialog } from '../components/DialogueStitchDialog';
 import { HalfStarRating } from '../components/HalfStarRating';
@@ -56,8 +56,20 @@ export function WorkDetailView({ workId }: { workId?: string }) {
   const [detailWork, setDetailWork] = useState<Work | null>(null);
   const [detailLogs, setDetailLogs] = useState<WatchLog[] | null>(null);
   const [detailHighlights, setDetailHighlights] = useState<Highlight[] | null>(null);
+  const [detailRefreshTick, setDetailRefreshTick] = useState(0);
 
-  const work = detailWork ?? works.find((w) => w.id === resolvedId);
+  const storeWork = useMemo(() => works.find((w) => w.id === resolvedId), [works, resolvedId]);
+  const work = useMemo(() => {
+    if (!detailWork || detailWork.id !== resolvedId) return storeWork;
+    if (!storeWork || storeWork.id !== detailWork.id) return detailWork;
+    return {
+      ...detailWork,
+      ...storeWork,
+      seasons: (storeWork.seasons ?? []).length > 0 ? storeWork.seasons : detailWork.seasons,
+      media: storeWork.media ?? detailWork.media,
+    };
+  }, [detailWork, storeWork, resolvedId]);
+
   const workLogs = useMemo(
     () => detailLogs ?? logs.filter((l) => l.workId === work?.id),
     [detailLogs, logs, work?.id],
@@ -67,7 +79,7 @@ export function WorkDetailView({ workId }: { workId?: string }) {
     [detailHighlights, highlights, work?.id],
   );
   const workCollections = useMemo(
-    () => (work ? collections.filter((c) => c.workIds.includes(work.id)) : []),
+    () => (work ? collections.filter((c) => (c.workIds ?? []).includes(work.id)) : []),
     [collections, work],
   );
 
@@ -84,7 +96,7 @@ export function WorkDetailView({ workId }: { workId?: string }) {
       })
       .catch(() => {});
     return () => ctrl.abort();
-  }, [resolvedId, works, logs, highlights]);
+  }, [resolvedId, detailRefreshTick]);
 
   const [selectedHlIds, setSelectedHlIds] = useState<string[]>([]);
   const [stitchOpen, setStitchOpen] = useState(false);
@@ -112,13 +124,35 @@ export function WorkDetailView({ workId }: { workId?: string }) {
   const [extInfo, setExtInfo] = useState<ExternalTokenIssueResponse | null>(null);
   const [extLoading, setExtLoading] = useState(false);
 
-  // Series active season
+  // Series active season & target episode
+  const seasons = work?.seasons ?? [];
   const [activeSeasonNum, setActiveSeasonNum] = useState<number>(1);
-  const activeSeason = work?.seasons?.find((s) => s.seasonNumber === activeSeasonNum) ?? work?.seasons?.[0];
+  const activeSeason = seasons.find((s) => s.seasonNumber === activeSeasonNum) ?? seasons[0];
+  const hlInitWorkRef = useRef<string>('');
+
+  const allEpisodes = useMemo(
+    () => seasons.flatMap((s) => s.episodes ?? []),
+    [seasons],
+  );
+
+  const targetEp = useMemo(() => {
+    if (!work || work.kind !== 'series') return undefined;
+    return (
+      allEpisodes.find((e) => e.id === work.activeEpisodeId && e.hasMedia) ??
+      allEpisodes.find((e) => e.seasonNumber > 0 && !e.watched && e.hasMedia) ??
+      allEpisodes.find((e) => e.hasMedia) ??
+      allEpisodes.find((e) => e.id === work.activeEpisodeId) ??
+      allEpisodes[0]
+    );
+  }, [work, allEpisodes]);
+
+  const targetMedia = work?.kind === 'series' ? targetEp?.media : work?.media;
 
   useEffect(() => {
     if (!work) return;
-    setActiveSeasonNum(work.seasons?.[0]?.seasonNumber ?? 1);
+    const firstSeason = (work.seasons ?? [])[0]?.seasonNumber ?? 1;
+    setActiveSeasonNum(firstSeason);
+    hlInitWorkRef.current = '';
     setSelectedHlIds(workHighlights.map((h) => h.id));
     setMetaEditorOpen(false);
     setMetaTitle(work.title);
@@ -128,6 +162,18 @@ export function WorkDetailView({ workId }: { workId?: string }) {
     setMetaSynopsis(work.synopsis);
     setExtInfo(null);
   }, [work?.id]);
+
+  useEffect(() => {
+    if (!work) return;
+    if (hlInitWorkRef.current !== work.id && workHighlights.length > 0) {
+      hlInitWorkRef.current = work.id;
+      setSelectedHlIds(workHighlights.map((h) => h.id));
+    }
+  }, [work?.id, workHighlights]);
+
+  useEffect(() => {
+    setExtInfo(null);
+  }, [targetEp?.id]);
 
   // L2 Anchored Popovers
   const [extOpen, setExtOpen] = useState(false);
@@ -154,13 +200,8 @@ export function WorkDetailView({ workId }: { workId?: string }) {
     );
   }
 
-  const nextEpisode =
-    work.seasons?.flatMap((s) => s.episodes).find((e) => e.id === work.activeEpisodeId) ??
-    work.seasons?.[0]?.episodes.find((e) => !e.watched && e.hasMedia) ??
-    work.seasons?.[0]?.episodes.find((e) => e.hasMedia) ??
-    work.seasons?.[0]?.episodes[0];
-
-  const spList = work.seasons?.find((s) => s.seasonNumber === 0)?.episodes ?? [];
+  const nextEpisode = targetEp;
+  const spList = seasons.find((s) => s.seasonNumber === 0)?.episodes ?? [];
   const stitchFrames = workHighlights
     .filter((h) => selectedHlIds.includes(h.id))
     .map((h) => ({ stillUrl: h.stillUrl, zh: h.quoteZh, en: h.quoteEn, highlightId: h.id }));
@@ -175,10 +216,11 @@ export function WorkDetailView({ workId }: { workId?: string }) {
     if (nextOpen && !extInfo && !extLoading) {
       setExtLoading(true);
       try {
-        const subId = work.media?.subtitles.find((s) => s.external)?.id ?? work.media?.subtitles[0]?.id;
+        const targetSubs = targetMedia?.subtitles ?? [];
+        const subId = targetSubs.find((s) => s.external)?.id ?? targetSubs[0]?.id;
         const issued = await kinoApi.createExternalToken({
           workId: work.id,
-          episodeId: work.kind === 'series' ? nextEpisode?.id : undefined,
+          episodeId: work.kind === 'series' ? targetEp?.id : undefined,
           subtitleId: subId,
           playerHint: '外部播放器直链',
         });
@@ -191,8 +233,8 @@ export function WorkDetailView({ workId }: { workId?: string }) {
     }
   };
 
-  const handleUploadArtwork = async (kind: 'poster' | 'backdrop', files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleUploadArtwork = async (kind: 'poster' | 'backdrop', files: File[]) => {
+    if (files.length === 0) return;
     try {
       await kinoApi.uploadWorkArtwork(work.id, kind, files[0]);
       const fresh = await refreshWork(work.id);
@@ -203,8 +245,8 @@ export function WorkDetailView({ workId }: { workId?: string }) {
     }
   };
 
-  const handleUploadSingleSubtitle = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleUploadSingleSubtitle = async (files: File[]) => {
+    if (files.length === 0) return;
     try {
       const sub = await kinoApi.uploadSubtitle(work.id, files[0]);
       const fresh = await refreshWork(work.id);
@@ -215,12 +257,12 @@ export function WorkDetailView({ workId }: { workId?: string }) {
     }
   };
 
-  const handleBatchSeasonSubtitles = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !activeSeason) return;
+  const handleBatchSeasonSubtitles = async (files: File[]) => {
+    if (files.length === 0 || !activeSeason) return;
     try {
-      const res = await kinoApi.uploadSeasonSubtitlesBatch(activeSeason.id, Array.from(files));
+      const res = await kinoApi.uploadSeasonSubtitlesBatch(activeSeason.id, files);
       setBatchSubReport(
-        res.results.map((r) =>
+        (res.results ?? []).map((r) =>
           r.matched
             ? `[E${String(r.episodeNumber ?? 0).padStart(2, '0')}] ${r.filename} ← ${r.origEncoding} → UTF-8`
             : `[未匹配] ${r.filename} (${r.reason})`,
@@ -291,7 +333,7 @@ export function WorkDetailView({ workId }: { workId?: string }) {
                   : '仅档案（暂无视频原件）'}
               </span>
               {work.year > 0 && <span className="detail-meta-chip">{work.year}{work.region ? ` · ${work.region}` : ''}</span>}
-              {work.genres.length > 0 && <span className="detail-meta-chip">{work.genres.join(' / ')}</span>}
+              {(work.genres ?? []).length > 0 && <span className="detail-meta-chip">{(work.genres ?? []).join(' / ')}</span>}
               {work.runtimeMin > 0 && (
                 <span className="detail-meta-chip k-nums">
                   {work.kind === 'movie' ? `${work.runtimeMin} 分钟` : `单集约 ${work.runtimeMin} 分钟`}
@@ -303,10 +345,10 @@ export function WorkDetailView({ workId }: { workId?: string }) {
               <h1 className="hero-title" style={{ fontSize: 'clamp(30px, 3.8vw, 48px)' }}>{work.title}</h1>
               <p style={{ fontSize: 13.5, color: 'var(--k-text-2)', marginTop: 6 }}>
                 {work.originalTitle}
-                {work.credits.length > 0 && (
+                {(work.credits ?? []).length > 0 && (
                   <>
                     {work.originalTitle ? ' · ' : ''}
-                    {work.credits.slice(0, 4).map((c, idx) => (
+                    {(work.credits ?? []).slice(0, 4).map((c, idx) => (
                       <span key={`${c.personId}-${c.role}-${idx}`}>
                         {idx > 0 && '、'}
                         <button
@@ -391,9 +433,39 @@ export function WorkDetailView({ workId }: { workId?: string }) {
       </section>
 
       <div className="kino-container">
-        <input ref={posterInputRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void handleUploadArtwork('poster', e.target.files)} />
-        <input ref={backdropInputRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void handleUploadArtwork('backdrop', e.target.files)} />
-        <input ref={singleSubInputRef} type="file" accept=".ass,.ssa,.srt,.vtt" style={{ display: 'none' }} onChange={(e) => void handleUploadSingleSubtitle(e.target.files)} />
+        <input
+          ref={posterInputRef}
+          type="file"
+          accept="image/*"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const list = Array.from(e.target.files ?? []);
+            e.target.value = '';
+            void handleUploadArtwork('poster', list);
+          }}
+        />
+        <input
+          ref={backdropInputRef}
+          type="file"
+          accept="image/*"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const list = Array.from(e.target.files ?? []);
+            e.target.value = '';
+            void handleUploadArtwork('backdrop', list);
+          }}
+        />
+        <input
+          ref={singleSubInputRef}
+          type="file"
+          accept=".ass,.ssa,.srt,.vtt"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const list = Array.from(e.target.files ?? []);
+            e.target.value = '';
+            void handleUploadSingleSubtitle(list);
+          }}
+        />
 
         <CollapsibleRegion open={metaEditorOpen}>
           <div style={{ marginBottom: 24, padding: 20, borderRadius: 'var(--k-radius-lg)', background: 'var(--k-surface)', border: '1px solid var(--k-hairline-strong)', display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -458,12 +530,12 @@ export function WorkDetailView({ workId }: { workId?: string }) {
           </div>
         </CollapsibleRegion>
 
-        {work.kind === 'series' && work.seasons ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 26 }}>
+        {work.kind === 'series' && seasons.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 26, marginBottom: 34 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14, flexWrap: 'wrap' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
                 <div ref={seasonPillRef} className="segmented-pill motion-tabs">
-                  {work.seasons.map((s) => (
+                  {seasons.map((s) => (
                     <button key={s.id} type="button" className={`segmented-btn ${activeSeason?.seasonNumber === s.seasonNumber ? 'is-active' : ''}`} onClick={() => setActiveSeasonNum(s.seasonNumber)}>
                       {s.title}
                     </button>
@@ -498,7 +570,7 @@ export function WorkDetailView({ workId }: { workId?: string }) {
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
-                  void handleBatchSeasonSubtitles(e.dataTransfer.files);
+                  void handleBatchSeasonSubtitles(Array.from(e.dataTransfer.files ?? []));
                 }}
                 style={{ padding: 18, borderRadius: 'var(--k-radius-lg)', background: 'var(--k-surface)', border: '1px dashed var(--k-hairline-strong)', display: 'flex', flexDirection: 'column', gap: 12 }}
               >
@@ -506,7 +578,18 @@ export function WorkDetailView({ workId }: { workId?: string }) {
                   <strong style={{ fontSize: 13.5 }}>整季拖拽或选择批量配对外挂字幕（自动识别集号并转无 BOM UTF-8）</strong>
                   <button type="button" style={{ fontSize: 12, color: 'var(--k-text-3)' }} onClick={() => setBatchSubOpen(false)}>收起</button>
                 </div>
-                <input ref={batchSubInputRef} type="file" multiple accept=".ass,.ssa,.srt,.vtt" style={{ display: 'none' }} onChange={(e) => void handleBatchSeasonSubtitles(e.target.files)} />
+                <input
+                  ref={batchSubInputRef}
+                  type="file"
+                  multiple
+                  accept=".ass,.ssa,.srt,.vtt"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const list = Array.from(e.target.files ?? []);
+                    e.target.value = '';
+                    void handleBatchSeasonSubtitles(list);
+                  }}
+                />
                 {batchSubReport.length > 0 && (
                   <div className="k-mono" style={{ fontSize: 12, color: 'var(--k-text-2)', display: 'flex', flexDirection: 'column', gap: 5 }}>
                     {batchSubReport.map((line, i) => <div key={i}>{line}</div>)}
@@ -521,7 +604,7 @@ export function WorkDetailView({ workId }: { workId?: string }) {
             </CollapsibleRegion>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {activeSeason?.episodes.map((ep) => {
+              {(activeSeason?.episodes ?? []).map((ep) => {
                 const insertedSp =
                   activeSeason.seasonNumber > 0
                     ? spList.find((sp) => sp.insertAfter?.season === activeSeason.seasonNumber && sp.insertAfter.episode === ep.episodeNumber)
@@ -608,39 +691,44 @@ export function WorkDetailView({ workId }: { workId?: string }) {
               })}
             </div>
           </div>
-        ) : (
-          <div className="detail-grid">
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 32, minWidth: 0 }}>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                <p style={{ fontSize: 14.5, color: 'var(--k-text-2)', lineHeight: 1.72 }}>{work.synopsis || '暂无剧情简介，可在管理菜单中就地编辑补充。'}</p>
+        )}
 
-                {work.hasMedia && work.media && (
-                  <div className="tech-spec-strip">
-                    <div>
-                      <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>视频流</div>
-                      <div style={{ fontSize: 13, fontWeight: 500, marginTop: 4 }}>{work.media.videoCodec || work.media.resolution}</div>
+        <div className="detail-grid">
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 32, minWidth: 0 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <p style={{ fontSize: 14.5, color: 'var(--k-text-2)', lineHeight: 1.72 }}>{work.synopsis || '暂无剧情简介，可在管理菜单中就地编辑补充。'}</p>
+
+              {work.hasMedia && targetMedia && (
+                <div className="tech-spec-strip">
+                  <div>
+                    <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>
+                      {work.kind === 'series' && targetEp
+                        ? `视频流 (S${targetEp.seasonNumber}E${String(targetEp.episodeNumber).padStart(2, '0')})`
+                        : '视频流'}
                     </div>
-                    <div>
-                      <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>音轨 ({work.media.audioTracks.length})</div>
-                      <div className="k-truncate" style={{ fontSize: 13, fontWeight: 500, marginTop: 4 }}>
-                        {work.media.audioTracks[0]?.label ?? '—'}
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>字幕 ({work.media.subtitles.length})</div>
-                      <div className="k-truncate" style={{ fontSize: 13, fontWeight: 500, marginTop: 4 }}>
-                        {work.media.subtitles.length > 0 ? work.media.subtitles.map((s) => s.format).slice(0, 3).join(' · ') : '暂无字幕'}
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>默认播放策略</div>
-                      <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--k-success)', marginTop: 4 }}>
-                        {work.media.reusableExportLabel ?? (work.media.playTier === 'L1' ? 'L1 原件直出' : work.media.playTier === 'L2' ? 'L2 无损重封装' : 'L3 RTX 3070 转码')}
-                      </div>
+                    <div style={{ fontSize: 13, fontWeight: 500, marginTop: 4 }}>{targetMedia.videoCodec || targetMedia.resolution}</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>音轨 ({(targetMedia.audioTracks ?? []).length})</div>
+                    <div className="k-truncate" style={{ fontSize: 13, fontWeight: 500, marginTop: 4 }}>
+                      {(targetMedia.audioTracks ?? [])[0]?.label ?? '—'}
                     </div>
                   </div>
-                )}
-              </div>
+                  <div>
+                    <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>字幕 ({(targetMedia.subtitles ?? []).length})</div>
+                    <div className="k-truncate" style={{ fontSize: 13, fontWeight: 500, marginTop: 4 }}>
+                      {(targetMedia.subtitles ?? []).length > 0 ? (targetMedia.subtitles ?? []).map((s) => s.format).slice(0, 3).join(' · ') : '暂无字幕'}
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>默认播放策略</div>
+                    <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--k-success)', marginTop: 4 }}>
+                      {targetMedia.reusableExportLabel ?? (targetMedia.playTier === 'L1' ? 'L1 原件直出' : targetMedia.playTier === 'L2' ? 'L2 无损重封装' : 'L3 RTX 3070 转码')}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
@@ -716,8 +804,15 @@ export function WorkDetailView({ workId }: { workId?: string }) {
                                 type="button"
                                 style={{ color: 'var(--k-gold)', flexShrink: 0 }}
                                 onClick={async () => {
-                                  const r = await kinoApi.pushHighlightCurio(h.id);
-                                  notify(r.message);
+                                  try {
+                                    const r = await kinoApi.pushHighlightCurio(h.id);
+                                    notify(r.message);
+                                    if (!r.pushed && r.downloadUrl) {
+                                      window.open(r.downloadUrl, '_blank');
+                                    }
+                                  } catch (e) {
+                                    notify(e instanceof Error ? e.message : '转存 Curio 失败');
+                                  }
                                 }}
                               >
                                 存 Curio
@@ -759,6 +854,7 @@ export function WorkDetailView({ workId }: { workId?: string }) {
                           });
                           setLogNote('');
                           setLogComposerOpen(false);
+                          setDetailRefreshTick((t) => t + 1);
                         }}
                       >
                         保存日志
@@ -800,8 +896,7 @@ export function WorkDetailView({ workId }: { workId?: string }) {
                 </div>
               )}
             </aside>
-          </div>
-        )}
+        </div>
       </div>
 
       {/* L2 External Player 12h Signed Direct Link Popover */}
@@ -815,7 +910,8 @@ export function WorkDetailView({ workId }: { workId?: string }) {
               </span>
             </div>
             <div style={{ color: 'var(--k-text-3)', marginTop: 3 }}>
-              原画 {(extInfo?.bitrateMbps || work.media?.bitrateMbps || 0).toFixed(1)} Mbps · 自动附带当前外挂字幕签名链
+              {work.kind === 'series' && targetEp ? `S${targetEp.seasonNumber}E${String(targetEp.episodeNumber).padStart(2, '0')} · ` : ''}
+              原画 {(extInfo?.bitrateMbps || targetMedia?.bitrateMbps || 0).toFixed(1)} Mbps · 自动附带当前外挂字幕签名链
             </div>
           </div>
 
@@ -861,11 +957,17 @@ export function WorkDetailView({ workId }: { workId?: string }) {
               setExtOpen(false);
               await addWatchLog({
                 workId: work.id,
+                episodeId: work.kind === 'series' ? targetEp?.id : undefined,
+                scope: work.kind === 'series' ? 'episode' : 'work',
                 sourceType: 'external',
                 sourceLabel: '外部播放器 · 快捷已看回填',
                 rating: work.rating,
-                note: '使用外部播放器看完后一键回填。',
+                note:
+                  work.kind === 'series' && targetEp
+                    ? `使用外部播放器看完 S${targetEp.seasonNumber}E${String(targetEp.episodeNumber).padStart(2, '0')} 后一键回填。`
+                    : '使用外部播放器看完后一键回填。',
               });
+              setDetailRefreshTick((t) => t + 1);
             }}
           >
             ✓ 已用外部播放器看完 → 一键标已看写日志
@@ -884,8 +986,8 @@ export function WorkDetailView({ workId }: { workId?: string }) {
               type="button"
               className="k-menu-item"
               onClick={async () => {
-                const subId = work.media?.subtitles[0]?.id;
-                await submitExportTask(work.id, '1080p_5m', 'soft', subId, work.kind === 'series' ? nextEpisode?.id : undefined);
+                const subId = targetMedia?.subtitles?.[0]?.id;
+                await submitExportTask(work.id, '1080p_5m', 'soft', subId, work.kind === 'series' ? targetEp?.id : undefined);
                 setExportOpen(false);
               }}
             >
@@ -899,8 +1001,8 @@ export function WorkDetailView({ workId }: { workId?: string }) {
               type="button"
               className="k-menu-item"
               onClick={async () => {
-                const subId = work.media?.subtitles[0]?.id;
-                await submitExportTask(work.id, '720p_2.5m', 'soft', subId, work.kind === 'series' ? nextEpisode?.id : undefined);
+                const subId = targetMedia?.subtitles?.[0]?.id;
+                await submitExportTask(work.id, '720p_2.5m', 'soft', subId, work.kind === 'series' ? targetEp?.id : undefined);
                 setExportOpen(false);
               }}
             >
@@ -910,16 +1012,20 @@ export function WorkDetailView({ workId }: { workId?: string }) {
               </div>
               <span style={{ fontSize: 12, color: 'var(--k-text-3)' }}>提交</span>
             </button>
-            {work.media && (
+            {targetMedia && (
               <a
-                href={`/kino/api/playback/direct/${work.media.mediaId}?download=1`}
+                href={`${API_PREFIX}/api/playback/direct/${encodeURIComponent(targetMedia.mediaId)}?download=1`}
                 className="k-menu-item"
                 style={{ textDecoration: 'none' }}
                 onClick={() => setExportOpen(false)}
               >
                 <div>
-                  <div style={{ fontWeight: 500 }}>直接下载原始视频原件</div>
-                  <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>{work.media.fileSizeGB.toFixed(2)} GB</div>
+                  <div style={{ fontWeight: 500 }}>
+                    {work.kind === 'series' && targetEp
+                      ? `直接下载 S${targetEp.seasonNumber}E${String(targetEp.episodeNumber).padStart(2, '0')} 原件`
+                      : '直接下载原始视频原件'}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>{targetMedia.fileSizeGB.toFixed(2)} GB</div>
                 </div>
                 <Download size={13} />
               </a>
@@ -959,7 +1065,19 @@ export function WorkDetailView({ workId }: { workId?: string }) {
           </button>
           {work.hasMedia && (
             <>
-              <button type="button" className="k-menu-item" onClick={() => { setMoreOpen(false); navigate({ page: 'ops' }); }}>
+              <button
+                type="button"
+                className="k-menu-item"
+                onClick={() => {
+                  setMoreOpen(false);
+                  navigate({
+                    page: 'ops',
+                    opsTab: 'upload',
+                    opsTargetWorkId: work.id,
+                    opsReplace: true,
+                  });
+                }}
+              >
                 <span>显式替换视频原件</span>
                 <span style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>保留笔记</span>
               </button>

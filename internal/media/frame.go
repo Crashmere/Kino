@@ -13,6 +13,75 @@ import (
 	"strings"
 )
 
+// HDRToneMapFilter builds a deterministic zscale+tonemap HDR->SDR filter chain.
+// When withInputFallback is true, explicit BT.2020/PQ (or HLG) input primaries/transfer/matrix are
+// supplied to avoid zscale error 3074 on MKVs missing color metadata tags.
+func HDRToneMapFilter(hdrType string, withInputFallback bool) string {
+	if !withInputFallback {
+		return "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+	}
+	tin := "smpte2084"
+	if strings.EqualFold(hdrType, "hlg") {
+		tin = "arib-std-b67"
+	}
+	return fmt.Sprintf("zscale=pin=bt2020:tin=%s:min=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p", tin)
+}
+
+// StageFlatFontDir collects fonts from fontsRoot/global/* and fontsRoot/works/<workID>/* into a
+// single flat temporary directory of symlinks because libass fontsdir does NOT recurse subdirectories.
+func StageFlatFontDir(fontsRoot, workID string) (string, func(), error) {
+	if strings.TrimSpace(fontsRoot) == "" {
+		return "", func() {}, nil
+	}
+	tmpDir, err := os.MkdirTemp("", "kino-fonts-*")
+	if err != nil {
+		return "", func() {}, err
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+
+	srcDirs := []string{filepath.Join(fontsRoot, "global")}
+	if workID != "" {
+		srcDirs = append(srcDirs, filepath.Join(fontsRoot, "works", workID))
+	}
+	idx := 0
+	for _, d := range srcDirs {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || !IsFontFile(e.Name()) {
+				continue
+			}
+			idx++
+			src := filepath.Join(d, e.Name())
+			dst := filepath.Join(tmpDir, fmt.Sprintf("%04d_%s", idx, e.Name()))
+			_ = os.Symlink(src, dst)
+		}
+	}
+	if idx == 0 {
+		cleanup()
+		return "", func() {}, nil
+	}
+	return tmpDir, cleanup, nil
+}
+
+// escapeFFmpegFilterPath escapes a filesystem path for FFmpeg filtergraph option values
+// across both filtergraph-level and filter-option-level unescaping (handles `'`, `:`, `,`, `;`, `[`, `]`, spaces).
+func escapeFFmpegFilterPath(p string) string {
+	p = strings.ReplaceAll(p, `\`, `/`)
+	r := strings.NewReplacer(
+		`:`, `\\:`,
+		`'`, `\\\'`,
+		`,`, `\,`,
+		`;`, `\;`,
+		`[`, `\[`,
+		`]`, `\]`,
+		` `, `\ `,
+	)
+	return r.Replace(p)
+}
+
 // ExtractStill extracts an original-resolution frame from the source media at tsMs,
 // automatically applying HDR->SDR tone mapping for HDR10/HLG/Dolby Vision sources.
 func ExtractStill(ctx context.Context, mediaPath, hdrType string, tsMs int64, outPath string, maxWidth int) error {
@@ -43,14 +112,10 @@ func ExtractStill(ctx context.Context, mediaPath, hdrType string, tsMs int64, ou
 	}
 
 	if hdrType != "" && hdrType != "sdr" {
-		// Try zscale+tonemap (deterministic, zero headless Vulkan display assumptions, works for HDR10/HLG/DV)
-		vfZscale := "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p" + scalePart
-		if err := runExtract(vfZscale); err == nil {
+		if err := runExtract(HDRToneMapFilter(hdrType, false) + scalePart); err == nil {
 			return nil
 		}
-		// Fallback to libplacebo if zscale lacks color metadata
-		vfPlacebo := "libplacebo=tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,format=yuv420p" + scalePart
-		if err := runExtract(vfPlacebo); err == nil {
+		if err := runExtract(HDRToneMapFilter(hdrType, true) + scalePart); err == nil {
 			return nil
 		}
 	}
@@ -75,12 +140,12 @@ func ExtractFrameStrip(ctx context.Context, mediaPath, hdrType string, fps float
 	TsMs  int64
 	File  string
 }, error) {
-	if fps <= 0 || fps > 120 {
+	if fps <= 0 || fps > 240 {
 		fps = 23.976
 	}
 	frameDurMs := int64(1000.0 / fps)
-	if frameDurMs < 16 {
-		frameDurMs = 42
+	if frameDurMs < 4 {
+		frameDurMs = 4
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, err
@@ -110,7 +175,7 @@ func ExtractFrameStrip(ctx context.Context, mediaPath, hdrType string, fps float
 }
 
 // BurnSubtitleOnStill composites clean bilingual cinema subtitles onto a raw still using FFmpeg libass.
-func BurnSubtitleOnStill(ctx context.Context, rawImgPath, outImgPath, quoteZh, quoteEn, fontDir string) error {
+func BurnSubtitleOnStill(ctx context.Context, rawImgPath, outImgPath, quoteZh, quoteEn, fontDir, workID string) error {
 	if strings.TrimSpace(quoteZh) == "" && strings.TrimSpace(quoteEn) == "" {
 		b, err := os.ReadFile(rawImgPath)
 		if err != nil {
@@ -128,12 +193,13 @@ func BurnSubtitleOnStill(ctx context.Context, rawImgPath, outImgPath, quoteZh, q
 		return err
 	}
 
+	flatFonts, cleanupFonts, _ := StageFlatFontDir(fontDir, workID)
+	defer cleanupFonts()
+
 	escAss := escapeFFmpegFilterPath(assPath)
-	vf := fmt.Sprintf("ass='%s'", escAss)
-	if fontDir != "" {
-		if _, err := os.Stat(fontDir); err == nil {
-			vf = fmt.Sprintf("ass='%s':fontsdir='%s'", escAss, escapeFFmpegFilterPath(fontDir))
-		}
+	vf := fmt.Sprintf("ass=filename=%s", escAss)
+	if flatFonts != "" {
+		vf = fmt.Sprintf("ass=filename=%s:fontsdir=%s", escAss, escapeFFmpegFilterPath(flatFonts))
 	}
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-y", "-v", "error",
@@ -166,18 +232,12 @@ func writeStillASS(path, zh, en string) error {
 }
 
 func escapeASSText(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, "\r\n", `\N`)
 	s = strings.ReplaceAll(s, "\n", `\N`)
 	s = strings.ReplaceAll(s, "{", "(")
 	s = strings.ReplaceAll(s, "}", ")")
 	return s
-}
-
-func escapeFFmpegFilterPath(p string) string {
-	p = strings.ReplaceAll(p, `\`, `/`)
-	p = strings.ReplaceAll(p, `:`, `\:`)
-	p = strings.ReplaceAll(p, `'`, `\'`)
-	return p
 }
 
 type StitchItem struct {
@@ -188,7 +248,7 @@ type StitchItem struct {
 
 // StitchDialogueStrip produces the classic cinema long-strip PNG:
 // Frame 0 in full 16:9 with bilingual subtitle + Frames 1..N showing bottom subtitle strip only.
-func StitchDialogueStrip(ctx context.Context, items []StitchItem, outPNGPath, tmpDir, fontDir string) error {
+func StitchDialogueStrip(ctx context.Context, items []StitchItem, outPNGPath, tmpDir, fontDir, workID string) error {
 	if len(items) < 2 {
 		return fmt.Errorf("at least 2 frames required to stitch")
 	}
@@ -204,7 +264,6 @@ func StitchDialogueStrip(ctx context.Context, items []StitchItem, outPNGPath, tm
 	for i, it := range items {
 		scaledPath := filepath.Join(tmpDir, fmt.Sprintf("norm_%d.jpg", i))
 		burnedPath := filepath.Join(tmpDir, fmt.Sprintf("burn_%d.jpg", i))
-		// Normalize width to 1280px 16:9 so all strips align cleanly
 		cmd := exec.CommandContext(ctx, "ffmpeg",
 			"-y", "-v", "error",
 			"-i", it.RawImagePath,
@@ -214,7 +273,7 @@ func StitchDialogueStrip(ctx context.Context, items []StitchItem, outPNGPath, tm
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("normalize stitch frame %d: %s (%w)", i, strings.TrimSpace(string(out)), err)
 		}
-		if err := BurnSubtitleOnStill(ctx, scaledPath, burnedPath, it.QuoteZh, it.QuoteEn, fontDir); err != nil {
+		if err := BurnSubtitleOnStill(ctx, scaledPath, burnedPath, it.QuoteZh, it.QuoteEn, fontDir, workID); err != nil {
 			return err
 		}
 		f, err := os.Open(burnedPath)
@@ -232,7 +291,6 @@ func StitchDialogueStrip(ctx context.Context, items []StitchItem, outPNGPath, tm
 	firstBounds := decoded[0].Bounds()
 	w := firstBounds.Dx()
 	firstH := firstBounds.Dy()
-	// Subsequent strips show the bottom 20% subtitle band (at least 116px)
 	stripH := firstH / 5
 	if stripH < 116 {
 		stripH = 116

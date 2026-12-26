@@ -23,8 +23,10 @@ export function RollWorkbench() {
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   })();
 
+  const isOpen = Boolean(rollPool && rollPool.length > 0 && pick);
+
   return (
-    <WorkbenchDialog open={Boolean(rollPool)} onClose={closeRoll}>
+    <WorkbenchDialog open={isOpen} onClose={closeRoll}>
       {pick && (
         <div style={{ padding: 22, display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -103,8 +105,10 @@ export function RollWorkbench() {
               onClick={() => {
                 const id = pick.id;
                 const playable = pick.hasMedia;
+                const epId = playable && pick.kind === 'series' ? pick.activeEpisodeId || undefined : undefined;
+                const start = playable && pick.activeProgressSec > 0 ? pick.activeProgressSec : undefined;
                 closeRoll();
-                navigate({ page: playable ? 'player' : 'detail', id });
+                navigate({ page: playable ? 'player' : 'detail', id, episodeId: epId, startSec: start });
               }}
             >
               <Play size={13} fill="currentColor" stroke="none" />

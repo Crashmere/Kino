@@ -104,11 +104,19 @@ function parseHashRoute(): RouteState {
   const ep = sp.get('ep') || undefined;
   const tRaw = sp.get('t');
   const startSec = tRaw != null && Number.isFinite(Number(tRaw)) ? Number(tRaw) : undefined;
+  const tabRaw = sp.get('tab');
+  const validOpsTabs = new Set(['import', 'upload', 'tasks', 'storage', 'trash']);
+  const opsTab = tabRaw && validOpsTabs.has(tabRaw) ? (tabRaw as RouteState['opsTab']) : undefined;
+  const opsTargetWorkId = sp.get('workId') || undefined;
+  const opsReplace = sp.get('replace') === '1' ? true : undefined;
   return {
     page: seg as RouteState['page'],
     id: id ? decodeURIComponent(id) : undefined,
     episodeId: ep,
     startSec,
+    opsTab,
+    opsTargetWorkId,
+    opsReplace,
   };
 }
 
@@ -118,6 +126,11 @@ function serializeHashRoute(r: RouteState): string {
   const sp = new URLSearchParams();
   if (r.episodeId) sp.set('ep', r.episodeId);
   if (r.startSec != null && r.startSec > 0) sp.set('t', String(Math.floor(r.startSec)));
+  if (r.page === 'ops') {
+    if (r.opsTab) sp.set('tab', r.opsTab);
+    if (r.opsTargetWorkId) sp.set('workId', r.opsTargetWorkId);
+    if (r.opsReplace) sp.set('replace', '1');
+  }
   const qs = sp.toString();
   if (qs) out += `?${qs}`;
   return out;
@@ -125,10 +138,16 @@ function serializeHashRoute(r: RouteState): string {
 
 export function KinoStoreProvider({ children }: { children: ReactNode }) {
   const [route, setRoute] = useState<RouteState>(parseHashRoute);
+  const routeRef = useRef<RouteState>(route);
+  routeRef.current = route;
   const historyRef = useRef<RouteState[]>([]);
 
   useEffect(() => {
-    const onHash = () => setRoute(parseHashRoute());
+    const onHash = () => {
+      const next = parseHashRoute();
+      routeRef.current = next;
+      setRoute(next);
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -221,12 +240,12 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
   }, [refreshAll]);
 
   const navigate = useCallback((next: RouteState) => {
-    setRoute((prev) => {
-      if (prev.page !== next.page || prev.id !== next.id || prev.episodeId !== next.episodeId) {
-        historyRef.current = [...historyRef.current.slice(-15), prev];
-      }
-      return next;
-    });
+    const prev = routeRef.current;
+    if (prev.page !== next.page || prev.id !== next.id || prev.episodeId !== next.episodeId) {
+      historyRef.current = [...historyRef.current.slice(-15), prev];
+    }
+    routeRef.current = next;
+    setRoute(next);
     const targetHash = serializeHashRoute(next);
     if (window.location.hash !== targetHash) {
       window.history.pushState(null, '', targetHash);
@@ -237,6 +256,7 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
   const goBack = useCallback(() => {
     const prev = historyRef.current.pop();
     const target = prev ?? { page: 'home' };
+    routeRef.current = target;
     setRoute(target);
     window.history.replaceState(null, '', serializeHashRoute(target));
   }, []);
@@ -620,7 +640,14 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
       commandOpen,
       setCommandOpen,
       rollPool,
-      openRoll: (pool) => setRollPool(pool.length ? pool : works),
+      openRoll: (pool) => {
+        const candidates = pool.length ? pool : works;
+        if (candidates.length === 0) {
+          notify('片库暂无可摇号作品');
+          return;
+        }
+        setRollPool(candidates);
+      },
       closeRoll: () => setRollPool(null),
     }),
     [

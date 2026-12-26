@@ -34,14 +34,14 @@ export function PersonHubView({ personId }: { personId?: string }) {
 
   const person = detail?.person ?? persons.find((p) => p.id === resolvedId);
   const allPersonWorks = useMemo(
-    () => detail?.works ?? works.filter((w) => w.credits.some((c) => c.personId === resolvedId)),
+    () => detail?.works ?? works.filter((w) => (w.credits ?? []).some((c) => c.personId === resolvedId)),
     [detail, works, resolvedId],
   );
 
   const visibleWorks = useMemo(() => {
     if (!person) return [];
     const list = allPersonWorks.filter((w) =>
-      roleFilter === 'all' ? true : w.credits.some((c) => c.personId === person.id && c.role === roleFilter),
+      roleFilter === 'all' ? true : (w.credits ?? []).some((c) => c.personId === person.id && c.role === roleFilter),
     );
     return [...list].sort((a, b) =>
       sortBy === 'rating' ? (b.rating ?? 0) - (a.rating ?? 0) : b.year - a.year,
@@ -94,7 +94,7 @@ export function PersonHubView({ personId }: { personId?: string }) {
               <h1 className="page-title-serif" style={{ marginTop: 4 }}>{person.name}</h1>
               <p style={{ fontSize: 13, color: 'var(--k-text-2)', marginTop: 4 }}>
                 {person.originalName}
-                {person.aliases.length > 0 && ` · 别名：${person.aliases.join(' / ')}`}
+                {(person.aliases ?? []).length > 0 && ` · 别名：${(person.aliases ?? []).join(' / ')}`}
               </p>
             </div>
           </div>
@@ -194,41 +194,82 @@ export function PersonHubView({ personId }: { personId?: string }) {
         {viewMode === 'poster' ? (
           <div className="poster-grid-5">
             {visibleWorks.map((w) => {
-              const roles = w.credits.filter((c) => c.personId === person.id).map((c) => c.role).join(' / ');
+              const roles = (w.credits ?? []).filter((c) => c.personId === person.id).map((c) => c.role).join(' / ');
               return <PosterCard key={w.id} work={w} subtitleOverride={roles} onOpen={(id) => navigate({ page: 'detail', id })} />;
             })}
           </div>
         ) : (
-          <div className="compact-table-wrap">
-            <table className="compact-table">
-              <thead>
-                <tr>
-                  <th>作品</th>
-                  <th>职务</th>
-                  <th>片源规格</th>
-                  <th style={{ textAlign: 'right' }}>评分</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleWorks.map((w) => (
-                  <tr key={w.id} onClick={() => navigate({ page: 'detail', id: w.id })}>
-                    <td>
-                      <strong>{w.title}</strong> <span style={{ color: 'var(--k-text-3)', marginLeft: 4 }}>{w.year || ''}</span>
-                    </td>
-                    <td style={{ color: 'var(--k-text-2)' }}>
-                      {w.credits.filter((c) => c.personId === person.id).map((c) => c.role).join(' / ')}
-                    </td>
-                    <td>
-                      <span className={w.hasMedia ? 'k-badge-spec' : 'k-badge-archive'}>{w.hasMedia ? w.media?.resolution : '仅档案'}</span>
-                    </td>
-                    <td className="k-nums" style={{ textAlign: 'right', color: 'var(--k-gold)', fontWeight: 600 }}>
-                      {w.rating != null ? `★ ${w.rating.toFixed(1)}` : '—'}
-                    </td>
+          <>
+            <div className="compact-table-wrap">
+              <table className="compact-table">
+                <thead>
+                  <tr>
+                    <th>作品</th>
+                    <th>职务</th>
+                    <th>片源规格</th>
+                    <th style={{ textAlign: 'right' }}>评分</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {visibleWorks.map((w) => (
+                    <tr key={w.id} onClick={() => navigate({ page: 'detail', id: w.id })}>
+                      <td>
+                        <strong>{w.title}</strong> <span style={{ color: 'var(--k-text-3)', marginLeft: 4 }}>{w.year || ''}</span>
+                      </td>
+                      <td style={{ color: 'var(--k-text-2)' }}>
+                        {(w.credits ?? []).filter((c) => c.personId === person.id).map((c) => c.role).join(' / ')}
+                      </td>
+                      <td>
+                        <span className={w.hasMedia ? 'k-badge-spec' : 'k-badge-archive'}>{w.hasMedia ? (w.media?.resolution ?? '已入库') : '仅档案'}</span>
+                      </td>
+                      <td className="k-nums" style={{ textAlign: 'right', color: 'var(--k-gold)', fontWeight: 600 }}>
+                        {w.rating != null ? `★ ${w.rating.toFixed(1)}` : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="mobile-compact-list">
+              {visibleWorks.map((w) => {
+                const roles = (w.credits ?? []).filter((c) => c.personId === person.id).map((c) => c.role).join(' / ');
+                const cover = w.posterUrl || w.backdropUrl;
+                return (
+                  <div key={w.id} className="mobile-compact-row" onClick={() => navigate({ page: 'detail', id: w.id })}>
+                    <div
+                      style={{
+                        width: 42,
+                        height: 58,
+                        borderRadius: 6,
+                        overflow: 'hidden',
+                        flexShrink: 0,
+                        background: `linear-gradient(145deg, ${w.posterTone?.[0] ?? '#181c26'}, ${w.posterTone?.[1] ?? '#10131a'})`,
+                      }}
+                    >
+                      {cover && <img src={cover} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div className="k-truncate" style={{ fontWeight: 600, fontSize: 14 }}>
+                        {w.title} <span style={{ color: 'var(--k-text-3)', fontWeight: 400 }}>{w.year || ''}</span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 5, flexWrap: 'wrap' }}>
+                        <span className={w.hasMedia ? 'k-badge-spec' : 'k-badge-archive'}>
+                          {w.hasMedia ? (w.media?.resolution ?? '已入库') : '仅档案'}
+                        </span>
+                        {roles && <span style={{ fontSize: 12, color: 'var(--k-text-2)' }}>{roles}</span>}
+                      </div>
+                    </div>
+                    <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                      <div className="k-nums" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--k-gold)' }}>
+                        {w.rating != null ? `★ ${w.rating.toFixed(1)}` : '—'}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </div>
 
@@ -246,7 +287,7 @@ export function PersonHubView({ personId }: { personId?: string }) {
                 <span style={{ padding: '2px 7px', borderRadius: 5, background: 'rgba(255,255,255,0.08)', color: 'var(--k-text-2)', fontSize: 11.5 }}>待合并来源</span>
                 <div style={{ fontSize: 15, fontWeight: 600, marginTop: 10 }}>{person.duplicateCandidate.name}</div>
                 <div style={{ fontSize: 12, color: 'var(--k-text-2)', marginTop: 4 }}>
-                  {person.duplicateCandidate.sampleTitles.join('、') || `${person.duplicateCandidate.workCount} 部作品`}
+                  {(person.duplicateCandidate.sampleTitles ?? []).join('、') || `${person.duplicateCandidate.workCount} 部作品`}
                 </div>
               </div>
             </div>

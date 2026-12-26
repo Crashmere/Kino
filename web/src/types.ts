@@ -17,6 +17,9 @@ export interface RouteState {
   id?: string;
   episodeId?: string;
   startSec?: number;
+  opsTab?: 'import' | 'upload' | 'tasks' | 'storage' | 'trash';
+  opsTargetWorkId?: string;
+  opsReplace?: boolean;
 }
 
 export interface AudioTrack {
@@ -384,6 +387,7 @@ export interface AnnualReport {
 export interface PlaybackPlan {
   sessionId: string;
   mediaId: string;
+  episodeId?: string;
   tier: 'L1' | 'L1_EXPORT' | 'L2' | 'L3';
   streamType: 'direct' | 'hls';
   streamUrl: string;

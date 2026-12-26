@@ -36,73 +36,84 @@ type CreditInput struct {
 }
 
 type CreateWorkInput struct {
-	Kind             string          `json:"kind"`
-	Title            string          `json:"title"`
-	OriginalTitle    string          `json:"originalTitle"`
-	SortTitle        string          `json:"sortTitle"`
-	Aliases          []string        `json:"aliases"`
-	Year             int             `json:"year"`
-	Region           string          `json:"region"`
-	Genres           []string        `json:"genres"`
-	RuntimeMin       int             `json:"runtimeMin"`
-	Synopsis         string          `json:"synopsis"`
-	PosterTone       *[3]string      `json:"posterTone,omitempty"`
-	PosterAccent     string          `json:"posterAccent,omitempty"`
-	Status           string          `json:"status"`
-	Rating           *float64        `json:"rating"`
-	ShortReview      string          `json:"shortReview"`
-	Tags             []string        `json:"tags"`
-	ExternalIDs      ExternalIDsDTO  `json:"externalIds"`
-	Credits          []CreditInput   `json:"credits"`
-	DefaultAudioPref string          `json:"defaultAudioPref"`
-	DefaultSubPref   string          `json:"defaultSubPref"`
-	Seasons          []SeasonInput   `json:"seasons,omitempty"`
+	Kind             string         `json:"kind"`
+	Title            string         `json:"title"`
+	OriginalTitle    string         `json:"originalTitle"`
+	SortTitle        string         `json:"sortTitle"`
+	Aliases          []string       `json:"aliases"`
+	Year             int            `json:"year"`
+	Region           string         `json:"region"`
+	Genres           []string       `json:"genres"`
+	RuntimeMin       int            `json:"runtimeMin"`
+	Synopsis         string         `json:"synopsis"`
+	PosterTone       *[3]string     `json:"posterTone,omitempty"`
+	PosterAccent     string         `json:"posterAccent,omitempty"`
+	Status           string         `json:"status"`
+	Rating           *float64       `json:"rating"`
+	ShortReview      string         `json:"shortReview"`
+	Tags             []string       `json:"tags"`
+	ExternalIDs      ExternalIDsDTO `json:"externalIds"`
+	Credits          []CreditInput  `json:"credits"`
+	DefaultAudioPref string         `json:"defaultAudioPref"`
+	DefaultSubPref   string         `json:"defaultSubPref"`
+	Seasons          []SeasonInput  `json:"seasons,omitempty"`
 }
 
 type SeasonInput struct {
-	SeasonNumber int            `json:"seasonNumber"`
-	Title        string         `json:"title"`
-	Synopsis     string         `json:"synopsis"`
-	Year         int            `json:"year"`
-	Status       string         `json:"status"`
-	Rating       *float64       `json:"rating"`
-	Episodes     []EpisodeInput `json:"episodes,omitempty"`
+	SeasonNumber   int            `json:"seasonNumber"`
+	Title          string         `json:"title"`
+	Synopsis       string         `json:"synopsis"`
+	Year           int            `json:"year"`
+	Status         string         `json:"status"`
+	Rating         *float64       `json:"rating"`
+	Episodes       []EpisodeInput `json:"episodes,omitempty"`
+	FillEmptyOnly  bool           `json:"fillEmptyOnly,omitempty"`
+	ForceOverwrite bool           `json:"forceOverwrite,omitempty"`
 }
 
 type EpisodeInput struct {
-	EpisodeNumber      int             `json:"episodeNumber"`
-	Title              string          `json:"title"`
-	Synopsis           string          `json:"synopsis"`
-	AirDate            string          `json:"airDate"`
-	RuntimeMin         int             `json:"runtimeMin"`
-	Watched            bool            `json:"watched"`
-	Rating             *float64        `json:"rating"`
-	ShortNote          string          `json:"shortNote"`
-	InsertAfter        *InsertAfterDTO `json:"insertAfter,omitempty"`
+	EpisodeNumber int             `json:"episodeNumber"`
+	Title         string          `json:"title"`
+	Synopsis      string          `json:"synopsis"`
+	AirDate       string          `json:"airDate"`
+	RuntimeMin    int             `json:"runtimeMin"`
+	Watched       bool            `json:"watched"`
+	Rating        *float64        `json:"rating"`
+	ShortNote     string          `json:"shortNote"`
+	InsertAfter   *InsertAfterDTO `json:"insertAfter,omitempty"`
+}
+
+type ExternalIDsPatch struct {
+	TMDB    *string `json:"tmdb,omitempty"`
+	IMDb    *string `json:"imdb,omitempty"`
+	Douban  *string `json:"douban,omitempty"`
+	Bangumi *string `json:"bangumi,omitempty"`
 }
 
 type PatchWorkInput struct {
-	Title              *string         `json:"title,omitempty"`
-	OriginalTitle      *string         `json:"originalTitle,omitempty"`
-	SortTitle          *string         `json:"sortTitle,omitempty"`
-	Aliases            *[]string       `json:"aliases,omitempty"`
-	Year               *int            `json:"year,omitempty"`
-	Region             *string         `json:"region,omitempty"`
-	Genres             *[]string       `json:"genres,omitempty"`
-	RuntimeMin         *int            `json:"runtimeMin,omitempty"`
-	Synopsis           *string         `json:"synopsis,omitempty"`
-	Status             *string         `json:"status,omitempty"`
-	Rating             *float64        `json:"rating,omitempty"`
-	ClearRating        bool            `json:"clearRating,omitempty"`
-	ShortReview        *string         `json:"shortReview,omitempty"`
-	Tags               *[]string       `json:"tags,omitempty"`
-	ExternalIDs        *ExternalIDsDTO `json:"externalIds,omitempty"`
-	Credits            *[]CreditInput  `json:"credits,omitempty"`
-	DefaultAudioPref   *string         `json:"defaultAudioPref,omitempty"`
-	DefaultSubPref     *string         `json:"defaultSubPref,omitempty"`
-	HiddenFromContinue *bool           `json:"hiddenFromContinue,omitempty"`
-	FillEmptyOnly      bool            `json:"fillEmptyOnly,omitempty"`
-	ForceOverwrite     bool            `json:"forceOverwrite,omitempty"`
+	Title              *string           `json:"title,omitempty"`
+	OriginalTitle      *string           `json:"originalTitle,omitempty"`
+	SortTitle          *string           `json:"sortTitle,omitempty"`
+	Aliases            *[]string         `json:"aliases,omitempty"`
+	Year               *int              `json:"year,omitempty"`
+	Region             *string           `json:"region,omitempty"`
+	Genres             *[]string         `json:"genres,omitempty"`
+	RuntimeMin         *int              `json:"runtimeMin,omitempty"`
+	Synopsis           *string           `json:"synopsis,omitempty"`
+	PosterTone         *[3]string        `json:"posterTone,omitempty"`
+	PosterAccent       *string           `json:"posterAccent,omitempty"`
+	Status             *string           `json:"status,omitempty"`
+	Rating             *float64          `json:"rating,omitempty"`
+	ClearRating        bool              `json:"clearRating,omitempty"`
+	ShortReview        *string           `json:"shortReview,omitempty"`
+	Tags               *[]string         `json:"tags,omitempty"`
+	ExternalIDs        *ExternalIDsPatch `json:"externalIds,omitempty"`
+	Credits            *[]CreditInput    `json:"credits,omitempty"`
+	DefaultAudioPref   *string           `json:"defaultAudioPref,omitempty"`
+	DefaultSubPref     *string           `json:"defaultSubPref,omitempty"`
+	HiddenFromContinue *bool             `json:"hiddenFromContinue,omitempty"`
+	FillEmptyOnly      bool              `json:"fillEmptyOnly,omitempty"`
+	ForceOverwrite     bool              `json:"forceOverwrite,omitempty"`
 }
 
 type PatchSeasonInput struct {
@@ -120,17 +131,40 @@ type PatchSeasonInput struct {
 }
 
 type PatchEpisodeInput struct {
-	Title          *string         `json:"title,omitempty"`
-	Synopsis       *string         `json:"synopsis,omitempty"`
-	AirDate        *string         `json:"airDate,omitempty"`
-	RuntimeMin     *int            `json:"runtimeMin,omitempty"`
-	Watched        *bool           `json:"watched,omitempty"`
-	Rating         *float64        `json:"rating,omitempty"`
-	ClearRating    bool            `json:"clearRating,omitempty"`
-	ShortNote      *string         `json:"shortNote,omitempty"`
-	InsertAfter    *InsertAfterDTO `json:"insertAfter,omitempty"`
-	FillEmptyOnly  bool            `json:"fillEmptyOnly,omitempty"`
-	ForceOverwrite bool            `json:"forceOverwrite,omitempty"`
+	Title            *string         `json:"title,omitempty"`
+	Synopsis         *string         `json:"synopsis,omitempty"`
+	AirDate          *string         `json:"airDate,omitempty"`
+	RuntimeMin       *int            `json:"runtimeMin,omitempty"`
+	Watched          *bool           `json:"watched,omitempty"`
+	Rating           *float64        `json:"rating,omitempty"`
+	ClearRating      bool            `json:"clearRating,omitempty"`
+	ShortNote        *string         `json:"shortNote,omitempty"`
+	InsertAfter      *InsertAfterDTO `json:"insertAfter,omitempty"`
+	ClearInsertAfter bool            `json:"clearInsertAfter,omitempty"`
+	FillEmptyOnly    bool            `json:"fillEmptyOnly,omitempty"`
+	ForceOverwrite   bool            `json:"forceOverwrite,omitempty"`
+}
+
+func isPlaceholderSeasonTitle(title string, seaNum int) bool {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return true
+	}
+	if seaNum == 0 && (t == "特别篇 · Season 0" || strings.EqualFold(t, "Season 0") || t == "特别篇") {
+		return true
+	}
+	return t == fmt.Sprintf("第 %d 季", seaNum) || strings.EqualFold(t, fmt.Sprintf("Season %d", seaNum))
+}
+
+func isPlaceholderEpisodeTitle(title string, seaNum, epNum int) bool {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return true
+	}
+	if seaNum == 0 && (strings.EqualFold(t, fmt.Sprintf("SP%02d", epNum)) || strings.EqualFold(t, fmt.Sprintf("SP%d", epNum))) {
+		return true
+	}
+	return t == fmt.Sprintf("第 %d 集", epNum) || strings.EqualFold(t, fmt.Sprintf("E%02d", epNum)) || strings.EqualFold(t, fmt.Sprintf("Episode %d", epNum))
 }
 
 func (s *Store) CreateWork(ctx context.Context, in CreateWorkInput) (*WorkDTO, error) {
@@ -227,31 +261,48 @@ func (s *Store) CreateWork(ctx context.Context, in CreateWorkInput) (*WorkDTO, e
 }
 
 func (s *Store) upsertSeasonTx(ctx context.Context, tx *sql.Tx, workID string, in SeasonInput, now string) (string, error) {
-	var seasonID string
-	err := tx.QueryRowContext(ctx, `SELECT id FROM seasons WHERE work_id=? AND season_number=?`, workID, in.SeasonNumber).Scan(&seasonID)
-	seaTitle := strings.TrimSpace(in.Title)
-	if seaTitle == "" {
-		if in.SeasonNumber == 0 {
-			seaTitle = "特别篇 · Season 0"
-		} else {
-			seaTitle = fmt.Sprintf("第 %d 季", in.SeasonNumber)
-		}
+	if in.SeasonNumber < 0 {
+		return "", ErrBadRequest("INVALID_SEASON", "季号不能为负数")
 	}
+	var seasonID, curTitle, curSynopsis, curStatus string
+	var curYear, curWatchCount int
+	var curRating sql.NullInt64
+	err := tx.QueryRowContext(ctx, `
+		SELECT id, title, synopsis, year, status, rating, watch_count
+		FROM seasons WHERE work_id=? AND season_number=?`, workID, in.SeasonNumber,
+	).Scan(&seasonID, &curTitle, &curSynopsis, &curYear, &curStatus, &curRating, &curWatchCount)
+
 	seaStatus := strings.TrimSpace(in.Status)
-	if seaStatus == "" {
-		seaStatus = "want"
+	if seaStatus != "" && seaStatus != "want" && seaStatus != "watching" && seaStatus != "watched" && seaStatus != "dropped" {
+		return "", ErrBadRequest("INVALID_STATUS", "无效的分季状态")
 	}
 	ratingDB, errR := StarsToDB(in.Rating)
 	if errR != nil {
 		return "", errR
 	}
+	protect := in.FillEmptyOnly && !in.ForceOverwrite
 
 	if err == sql.ErrNoRows {
+		seaTitle := strings.TrimSpace(in.Title)
+		if seaTitle == "" {
+			if in.SeasonNumber == 0 {
+				seaTitle = "特别篇 · Season 0"
+			} else {
+				seaTitle = fmt.Sprintf("第 %d 季", in.SeasonNumber)
+			}
+		}
+		if seaStatus == "" {
+			seaStatus = "want"
+		}
+		wc := 0
+		if seaStatus == "watched" {
+			wc = 1
+		}
 		seasonID = NewID("sea_", 6)
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO seasons (id, work_id, season_number, title, synopsis, year, status, rating, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?)`,
-			seasonID, workID, in.SeasonNumber, seaTitle, strings.TrimSpace(in.Synopsis), in.Year, seaStatus, ratingDB, now, now,
+			INSERT INTO seasons (id, work_id, season_number, title, synopsis, year, status, rating, watch_count, created_at, updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			seasonID, workID, in.SeasonNumber, seaTitle, strings.TrimSpace(in.Synopsis), in.Year, seaStatus, ratingDB, wc, now, now,
 		)
 		if err != nil {
 			return "", err
@@ -260,11 +311,31 @@ func (s *Store) upsertSeasonTx(ctx context.Context, tx *sql.Tx, workID string, i
 		return "", err
 	} else {
 		explicitTitle := strings.TrimSpace(in.Title)
+		if explicitTitle != "" && (!protect || isPlaceholderSeasonTitle(curTitle, in.SeasonNumber)) {
+			curTitle = explicitTitle
+		}
+		if syn := strings.TrimSpace(in.Synopsis); syn != "" && (!protect || strings.TrimSpace(curSynopsis) == "") {
+			curSynopsis = syn
+		}
+		if in.Year > 0 && (!protect || curYear == 0) {
+			curYear = in.Year
+		}
+		if seaStatus != "" && !protect {
+			curStatus = seaStatus
+			if seaStatus == "watched" && curWatchCount < 1 {
+				curWatchCount = 1
+			}
+		}
+		var ratingParam any
+		if curRating.Valid {
+			ratingParam = curRating.Int64
+		}
+		if ratingDB != nil && (!protect || !curRating.Valid) {
+			ratingParam = *ratingDB
+		}
 		_, err = tx.ExecContext(ctx, `
-			UPDATE seasons SET title=CASE WHEN ?<>'' THEN ? ELSE title END,
-			synopsis=CASE WHEN ?<>'' THEN ? ELSE synopsis END,
-			year=CASE WHEN ?>0 THEN ? ELSE year END, deleted_at=NULL, updated_at=? WHERE id=?`,
-			explicitTitle, explicitTitle, strings.TrimSpace(in.Synopsis), strings.TrimSpace(in.Synopsis), in.Year, in.Year, now, seasonID,
+			UPDATE seasons SET title=?, synopsis=?, year=?, status=?, rating=?, watch_count=?, deleted_at=NULL, updated_at=? WHERE id=?`,
+			curTitle, curSynopsis, curYear, curStatus, ratingParam, curWatchCount, now, seasonID,
 		)
 		if err != nil {
 			return "", err
@@ -272,43 +343,53 @@ func (s *Store) upsertSeasonTx(ctx context.Context, tx *sql.Tx, workID string, i
 	}
 
 	for _, ep := range in.Episodes {
-		if _, err := s.upsertEpisodeTx(ctx, tx, workID, seasonID, in.SeasonNumber, ep, now); err != nil {
+		if _, err := s.upsertEpisodeTx(ctx, tx, workID, seasonID, in.SeasonNumber, ep, protect, now); err != nil {
 			return "", err
 		}
 	}
 	return seasonID, nil
 }
 
-func (s *Store) upsertEpisodeTx(ctx context.Context, tx *sql.Tx, workID, seasonID string, seasonNum int, ep EpisodeInput, now string) (string, error) {
-	var epID string
-	err := tx.QueryRowContext(ctx, `SELECT id FROM episodes WHERE season_id=? AND episode_number=?`, seasonID, ep.EpisodeNumber).Scan(&epID)
-	title := strings.TrimSpace(ep.Title)
-	if title == "" {
-		if seasonNum == 0 {
-			title = fmt.Sprintf("SP%02d", ep.EpisodeNumber)
-		} else {
-			title = fmt.Sprintf("第 %d 集", ep.EpisodeNumber)
-		}
+func (s *Store) upsertEpisodeTx(ctx context.Context, tx *sql.Tx, workID, seasonID string, seasonNum int, ep EpisodeInput, protect bool, now string) (string, error) {
+	if ep.EpisodeNumber < 0 {
+		return "", ErrBadRequest("INVALID_EPISODE", "集号不能为负数")
 	}
+	var epID, curTitle, curSynopsis, curAirDate, curShortNote, curIaLabel string
+	var curRuntime, curWatched, curWatchCount int
+	var curRating, curIaS, curIaE sql.NullInt64
+	err := tx.QueryRowContext(ctx, `
+		SELECT id, title, synopsis, air_date, runtime_min, watched, watch_count, rating, short_note,
+		       insert_after_season, insert_after_episode, insert_after_label
+		FROM episodes WHERE season_id=? AND episode_number=?`, seasonID, ep.EpisodeNumber,
+	).Scan(&epID, &curTitle, &curSynopsis, &curAirDate, &curRuntime, &curWatched, &curWatchCount,
+		&curRating, &curShortNote, &curIaS, &curIaE, &curIaLabel)
+
 	ratingDB, errR := StarsToDB(ep.Rating)
 	if errR != nil {
 		return "", errR
 	}
-	var iaS, iaE any
-	var iaLabel string
-	if ep.InsertAfter != nil {
-		iaS = ep.InsertAfter.Season
-		iaE = ep.InsertAfter.Episode
-		iaLabel = strings.TrimSpace(ep.InsertAfter.Label)
-	}
-	watchedInt := 0
-	watchCount := 0
-	if ep.Watched {
-		watchedInt = 1
-		watchCount = 1
-	}
 
 	if err == sql.ErrNoRows {
+		title := strings.TrimSpace(ep.Title)
+		if title == "" {
+			if seasonNum == 0 {
+				title = fmt.Sprintf("SP%02d", ep.EpisodeNumber)
+			} else {
+				title = fmt.Sprintf("第 %d 集", ep.EpisodeNumber)
+			}
+		}
+		var iaS, iaE any
+		var iaLabel string
+		if ep.InsertAfter != nil {
+			iaS = ep.InsertAfter.Season
+			iaE = ep.InsertAfter.Episode
+			iaLabel = strings.TrimSpace(ep.InsertAfter.Label)
+		}
+		watchedInt, watchCount := 0, 0
+		if ep.Watched {
+			watchedInt = 1
+			watchCount = 1
+		}
 		epID = NewID("ep_", 6)
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO episodes (
@@ -325,19 +406,58 @@ func (s *Store) upsertEpisodeTx(ctx context.Context, tx *sql.Tx, workID, seasonI
 	if err != nil {
 		return "", err
 	}
-	explicitEpTitle := strings.TrimSpace(ep.Title)
+
+	if explicitEpTitle := strings.TrimSpace(ep.Title); explicitEpTitle != "" && (!protect || isPlaceholderEpisodeTitle(curTitle, seasonNum, ep.EpisodeNumber)) {
+		curTitle = explicitEpTitle
+	}
+	if syn := strings.TrimSpace(ep.Synopsis); syn != "" && (!protect || strings.TrimSpace(curSynopsis) == "") {
+		curSynopsis = syn
+	}
+	if ad := strings.TrimSpace(ep.AirDate); ad != "" && (!protect || strings.TrimSpace(curAirDate) == "") {
+		curAirDate = ad
+	}
+	if ep.RuntimeMin > 0 && (!protect || curRuntime == 0) {
+		curRuntime = ep.RuntimeMin
+	}
+	if ep.Watched && (!protect || curWatched == 0) {
+		curWatched = 1
+		if curWatchCount < 1 {
+			curWatchCount = 1
+		}
+	}
+	var ratingParam any
+	if curRating.Valid {
+		ratingParam = curRating.Int64
+	}
+	if ratingDB != nil && (!protect || !curRating.Valid) {
+		ratingParam = *ratingDB
+	}
+	if sn := strings.TrimSpace(ep.ShortNote); sn != "" && (!protect || strings.TrimSpace(curShortNote) == "") {
+		curShortNote = sn
+	}
+	var pIaS, pIaE any
+	if curIaS.Valid {
+		pIaS = curIaS.Int64
+	}
+	if curIaE.Valid {
+		pIaE = curIaE.Int64
+	}
+	if ep.InsertAfter != nil {
+		if !protect || (!curIaS.Valid && !curIaE.Valid) {
+			pIaS = ep.InsertAfter.Season
+			pIaE = ep.InsertAfter.Episode
+			curIaLabel = strings.TrimSpace(ep.InsertAfter.Label)
+		} else if strings.TrimSpace(curIaLabel) == "" && strings.TrimSpace(ep.InsertAfter.Label) != "" {
+			curIaLabel = strings.TrimSpace(ep.InsertAfter.Label)
+		}
+	}
+
 	_, err = tx.ExecContext(ctx, `
-		UPDATE episodes SET title=CASE WHEN ?<>'' THEN ? ELSE title END,
-		synopsis=CASE WHEN ?<>'' THEN ? ELSE synopsis END,
-		air_date=CASE WHEN ?<>'' THEN ? ELSE air_date END,
-		runtime_min=CASE WHEN ?>0 THEN ? ELSE runtime_min END,
-		insert_after_season=COALESCE(?, insert_after_season),
-		insert_after_episode=COALESCE(?, insert_after_episode),
-		insert_after_label=CASE WHEN ?<>'' THEN ? ELSE insert_after_label END,
+		UPDATE episodes SET title=?, synopsis=?, air_date=?, runtime_min=?, watched=?, watch_count=?,
+		rating=?, short_note=?, insert_after_season=?, insert_after_episode=?, insert_after_label=?,
 		deleted_at=NULL, updated_at=? WHERE id=?`,
-		explicitEpTitle, explicitEpTitle, strings.TrimSpace(ep.Synopsis), strings.TrimSpace(ep.Synopsis),
-		strings.TrimSpace(ep.AirDate), strings.TrimSpace(ep.AirDate),
-		ep.RuntimeMin, ep.RuntimeMin, iaS, iaE, iaLabel, iaLabel, now, epID,
+		curTitle, curSynopsis, curAirDate, curRuntime, curWatched, curWatchCount,
+		ratingParam, curShortNote, pIaS, pIaE, curIaLabel, now, epID,
 	)
 	return epID, err
 }
@@ -409,19 +529,20 @@ func (s *Store) PatchWork(ctx context.Context, workID string, in PatchWorkInput)
 	}
 	defer tx.Rollback()
 
-	var title, origTitle, sortTitle, aliasesJSON, region, genresJSON, synopsis, status, shortReview, tagsJSON string
+	var workKind, title, origTitle, sortTitle, aliasesJSON, region, genresJSON, synopsis, status, shortReview, tagsJSON string
+	var posterToneJSON, posterAccent, activeEpID string
 	var tmdbID, imdbID, doubanID, bangumiID, defAud, defSub string
 	var year, runtimeMin, watchCount int
 	var rating sql.NullInt64
 	err = tx.QueryRowContext(ctx, `
-		SELECT title, original_title, sort_title, aliases_json, year, region, genres_json,
-		       runtime_min, synopsis, status, rating, short_review, tags_json,
-		       tmdb_id, imdb_id, douban_id, bangumi_id, watch_count, default_audio_lang, default_sub_lang
+		SELECT kind, title, original_title, sort_title, aliases_json, year, region, genres_json,
+		       runtime_min, synopsis, poster_tone_json, poster_accent, status, rating, short_review, tags_json,
+		       tmdb_id, imdb_id, douban_id, bangumi_id, watch_count, default_audio_lang, default_sub_lang, COALESCE(active_episode_id,'')
 		FROM works WHERE id=? AND deleted_at IS NULL`, workID,
 	).Scan(
-		&title, &origTitle, &sortTitle, &aliasesJSON, &year, &region, &genresJSON,
-		&runtimeMin, &synopsis, &status, &rating, &shortReview, &tagsJSON,
-		&tmdbID, &imdbID, &doubanID, &bangumiID, &watchCount, &defAud, &defSub,
+		&workKind, &title, &origTitle, &sortTitle, &aliasesJSON, &year, &region, &genresJSON,
+		&runtimeMin, &synopsis, &posterToneJSON, &posterAccent, &status, &rating, &shortReview, &tagsJSON,
+		&tmdbID, &imdbID, &doubanID, &bangumiID, &watchCount, &defAud, &defSub, &activeEpID,
 	)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound("作品不存在")
@@ -463,6 +584,12 @@ func (s *Store) PatchWork(ctx context.Context, workID string, in PatchWorkInput)
 	if in.Synopsis != nil && (!protect || strings.TrimSpace(synopsis) == "") {
 		synopsis = strings.TrimSpace(*in.Synopsis)
 	}
+	if in.PosterTone != nil && (*in.PosterTone)[0] != "" && (!protect || posterToneJSON == "" || posterToneJSON == `["#1c202c","#3a4259","#0f1118"]`) {
+		posterToneJSON = marshalJSON(*in.PosterTone)
+	}
+	if in.PosterAccent != nil && strings.TrimSpace(*in.PosterAccent) != "" && (!protect || posterAccent == "" || posterAccent == "#d96846") {
+		posterAccent = strings.TrimSpace(*in.PosterAccent)
+	}
 	if in.Status != nil && !protect {
 		st := strings.TrimSpace(*in.Status)
 		if st != "want" && st != "watching" && st != "watched" && st != "dropped" {
@@ -493,33 +620,23 @@ func (s *Store) PatchWork(ctx context.Context, workID string, in PatchWorkInput)
 		tagsJSON = marshalJSON(nonNilSlice(*in.Tags))
 	}
 	if in.ExternalIDs != nil {
-		if protect {
-			if tmdbID == "" && strings.TrimSpace(in.ExternalIDs.TMDB) != "" {
-				tmdbID = strings.TrimSpace(in.ExternalIDs.TMDB)
+		applyExt := func(cur string, ptr *string) string {
+			if ptr == nil {
+				return cur
 			}
-			if imdbID == "" && strings.TrimSpace(in.ExternalIDs.IMDb) != "" {
-				imdbID = strings.TrimSpace(in.ExternalIDs.IMDb)
+			v := strings.TrimSpace(*ptr)
+			if protect {
+				if cur == "" && v != "" {
+					return v
+				}
+				return cur
 			}
-			if doubanID == "" && strings.TrimSpace(in.ExternalIDs.Douban) != "" {
-				doubanID = strings.TrimSpace(in.ExternalIDs.Douban)
-			}
-			if bangumiID == "" && strings.TrimSpace(in.ExternalIDs.Bangumi) != "" {
-				bangumiID = strings.TrimSpace(in.ExternalIDs.Bangumi)
-			}
-		} else {
-			if in.ExternalIDs.TMDB != "" || in.ForceOverwrite {
-				tmdbID = strings.TrimSpace(in.ExternalIDs.TMDB)
-			}
-			if in.ExternalIDs.IMDb != "" || in.ForceOverwrite {
-				imdbID = strings.TrimSpace(in.ExternalIDs.IMDb)
-			}
-			if in.ExternalIDs.Douban != "" || in.ForceOverwrite {
-				doubanID = strings.TrimSpace(in.ExternalIDs.Douban)
-			}
-			if in.ExternalIDs.Bangumi != "" || in.ForceOverwrite {
-				bangumiID = strings.TrimSpace(in.ExternalIDs.Bangumi)
-			}
+			return v
 		}
+		tmdbID = applyExt(tmdbID, in.ExternalIDs.TMDB)
+		imdbID = applyExt(imdbID, in.ExternalIDs.IMDb)
+		doubanID = applyExt(doubanID, in.ExternalIDs.Douban)
+		bangumiID = applyExt(bangumiID, in.ExternalIDs.Bangumi)
 	}
 	if in.DefaultAudioPref != nil && (!protect || strings.TrimSpace(defAud) == "") {
 		defAud = strings.TrimSpace(*in.DefaultAudioPref)
@@ -532,12 +649,12 @@ func (s *Store) PatchWork(ctx context.Context, workID string, in PatchWorkInput)
 	_, err = tx.ExecContext(ctx, `
 		UPDATE works SET
 			title=?, original_title=?, sort_title=?, aliases_json=?, year=?, region=?, genres_json=?,
-			runtime_min=?, synopsis=?, status=?, rating=?, short_review=?, tags_json=?,
+			runtime_min=?, synopsis=?, poster_tone_json=?, poster_accent=?, status=?, rating=?, short_review=?, tags_json=?,
 			tmdb_id=?, imdb_id=?, douban_id=?, bangumi_id=?, watch_count=?,
 			default_audio_lang=?, default_sub_lang=?, updated_at=?
 		WHERE id=?`,
 		title, origTitle, sortTitle, aliasesJSON, year, region, genresJSON,
-		runtimeMin, synopsis, status, ratingParam, shortReview, tagsJSON,
+		runtimeMin, synopsis, posterToneJSON, posterAccent, status, ratingParam, shortReview, tagsJSON,
 		tmdbID, imdbID, doubanID, bangumiID, watchCount, defAud, defSub, now, workID,
 	)
 	if err != nil {
@@ -558,19 +675,28 @@ func (s *Store) PatchWork(ctx context.Context, workID string, in PatchWorkInput)
 			}
 		}
 	}
-	if in.HiddenFromContinue != nil {
+	if in.HiddenFromContinue != nil && !protect {
 		hv := 0
 		if *in.HiddenFromContinue {
 			hv = 1
 		}
 		res, _ := tx.ExecContext(ctx, `UPDATE playback_states SET hidden_from_continue=?, updated_at=? WHERE work_id=?`, hv, now, workID)
 		if n, _ := res.RowsAffected(); n == 0 && hv == 1 {
-			_, _ = tx.ExecContext(ctx, `INSERT INTO playback_states(id, work_id, hidden_from_continue, updated_at) VALUES (?,?,1,?)`, NewID("pbs_", 6), workID, now)
+			if workKind == "movie" {
+				_, _ = tx.ExecContext(ctx, `INSERT INTO playback_states(id, work_id, hidden_from_continue, updated_at) VALUES (?,?,1,?)`, NewID("pbs_", 6), workID, now)
+			} else if activeEpID != "" {
+				_, _ = tx.ExecContext(ctx, `INSERT INTO playback_states(id, work_id, episode_id, hidden_from_continue, updated_at) VALUES (?,?,?,1,?)`, NewID("pbs_", 6), workID, activeEpID, now)
+			}
 		}
 	}
 
 	if err := s.rebuildWorkFTSTx(ctx, tx, workID); err != nil {
 		return nil, err
+	}
+	if titleChanged {
+		if err := s.rebuildHighlightsFTSForWorkTx(ctx, tx, workID, title); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -615,12 +741,12 @@ func (s *Store) PatchSeason(ctx context.Context, seasonID string, in PatchSeason
 	defer s.mu.Unlock()
 
 	var workID, title, synopsis, status, shortReview, defAud, defSub string
-	var year int
+	var seasonNum, year, watchCount int
 	var rating sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT work_id, title, synopsis, year, status, rating, short_review, default_audio_lang, default_sub_lang
+		SELECT work_id, season_number, title, synopsis, year, status, rating, short_review, watch_count, default_audio_lang, default_sub_lang
 		FROM seasons WHERE id=? AND deleted_at IS NULL`, seasonID,
-	).Scan(&workID, &title, &synopsis, &year, &status, &rating, &shortReview, &defAud, &defSub)
+	).Scan(&workID, &seasonNum, &title, &synopsis, &year, &status, &rating, &shortReview, &watchCount, &defAud, &defSub)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound("季不存在")
 	}
@@ -628,7 +754,7 @@ func (s *Store) PatchSeason(ctx context.Context, seasonID string, in PatchSeason
 		return nil, err
 	}
 	protect := in.FillEmptyOnly && !in.ForceOverwrite
-	if in.Title != nil && strings.TrimSpace(*in.Title) != "" && (!protect || strings.TrimSpace(title) == "") {
+	if in.Title != nil && strings.TrimSpace(*in.Title) != "" && (!protect || isPlaceholderSeasonTitle(title, seasonNum)) {
 		title = strings.TrimSpace(*in.Title)
 	}
 	if in.Synopsis != nil && (!protect || strings.TrimSpace(synopsis) == "") {
@@ -638,7 +764,14 @@ func (s *Store) PatchSeason(ctx context.Context, seasonID string, in PatchSeason
 		year = *in.Year
 	}
 	if in.Status != nil && !protect {
-		status = strings.TrimSpace(*in.Status)
+		st := strings.TrimSpace(*in.Status)
+		if st != "want" && st != "watching" && st != "watched" && st != "dropped" {
+			return nil, ErrBadRequest("INVALID_STATUS", "无效的分季状态")
+		}
+		status = st
+		if st == "watched" && watchCount < 1 {
+			watchCount = 1
+		}
 	}
 	var ratingParam any
 	if rating.Valid {
@@ -663,9 +796,9 @@ func (s *Store) PatchSeason(ctx context.Context, seasonID string, in PatchSeason
 		defSub = strings.TrimSpace(*in.DefaultSubLang)
 	}
 	_, err = s.db.ExecContext(ctx, `
-		UPDATE seasons SET title=?, synopsis=?, year=?, status=?, rating=?, short_review=?,
+		UPDATE seasons SET title=?, synopsis=?, year=?, status=?, rating=?, short_review=?, watch_count=?,
 		default_audio_lang=?, default_sub_lang=?, updated_at=? WHERE id=?`,
-		title, synopsis, year, status, ratingParam, shortReview, defAud, defSub, NowUTC(), seasonID,
+		title, synopsis, year, status, ratingParam, shortReview, watchCount, defAud, defSub, NowUTC(), seasonID,
 	)
 	if err != nil {
 		return nil, err
@@ -684,13 +817,13 @@ func (s *Store) PatchEpisode(ctx context.Context, episodeID string, in PatchEpis
 	defer tx.Rollback()
 
 	var workID, seasonID, title, synopsis, airDate, shortNote, iaLabel string
-	var seasonNum, runtimeMin, watched, watchCount int
+	var seasonNum, epNum, runtimeMin, watched, watchCount int
 	var rating, iaS, iaE sql.NullInt64
 	err = tx.QueryRowContext(ctx, `
-		SELECT work_id, season_id, season_number, title, synopsis, air_date, runtime_min,
+		SELECT work_id, season_id, season_number, episode_number, title, synopsis, air_date, runtime_min,
 		       watched, watch_count, rating, short_note, insert_after_season, insert_after_episode, insert_after_label
 		FROM episodes WHERE id=? AND deleted_at IS NULL`, episodeID,
-	).Scan(&workID, &seasonID, &seasonNum, &title, &synopsis, &airDate, &runtimeMin,
+	).Scan(&workID, &seasonID, &seasonNum, &epNum, &title, &synopsis, &airDate, &runtimeMin,
 		&watched, &watchCount, &rating, &shortNote, &iaS, &iaE, &iaLabel)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound("单集不存在")
@@ -700,7 +833,7 @@ func (s *Store) PatchEpisode(ctx context.Context, episodeID string, in PatchEpis
 	}
 
 	protect := in.FillEmptyOnly && !in.ForceOverwrite
-	if in.Title != nil && strings.TrimSpace(*in.Title) != "" && (!protect || strings.TrimSpace(title) == "") {
+	if in.Title != nil && strings.TrimSpace(*in.Title) != "" && (!protect || isPlaceholderEpisodeTitle(title, seasonNum, epNum)) {
 		title = strings.TrimSpace(*in.Title)
 	}
 	if in.Synopsis != nil && (!protect || strings.TrimSpace(synopsis) == "") {
@@ -745,10 +878,18 @@ func (s *Store) PatchEpisode(ctx context.Context, episodeID string, in PatchEpis
 	if iaE.Valid {
 		pIaE = iaE.Int64
 	}
-	if in.InsertAfter != nil && (!protect || (!iaS.Valid && !iaE.Valid)) {
-		pIaS = in.InsertAfter.Season
-		pIaE = in.InsertAfter.Episode
-		iaLabel = strings.TrimSpace(in.InsertAfter.Label)
+	if in.ClearInsertAfter && !protect {
+		pIaS = nil
+		pIaE = nil
+		iaLabel = ""
+	} else if in.InsertAfter != nil {
+		if !protect || (!iaS.Valid && !iaE.Valid) {
+			pIaS = in.InsertAfter.Season
+			pIaE = in.InsertAfter.Episode
+			iaLabel = strings.TrimSpace(in.InsertAfter.Label)
+		} else if strings.TrimSpace(iaLabel) == "" && strings.TrimSpace(in.InsertAfter.Label) != "" {
+			iaLabel = strings.TrimSpace(in.InsertAfter.Label)
+		}
 	}
 
 	now := NowUTC()
@@ -761,8 +902,8 @@ func (s *Store) PatchEpisode(ctx context.Context, episodeID string, in PatchEpis
 	if err != nil {
 		return nil, err
 	}
-	if in.Watched != nil && seasonNum > 0 {
-		if err := s.recomputeSeriesStatusTx(ctx, tx, workID, seasonID, now); err != nil {
+	if in.Watched != nil {
+		if err := s.recomputeSeriesStatusTx(ctx, tx, workID, seasonID, seasonNum, now); err != nil {
 			return nil, err
 		}
 	}
@@ -799,10 +940,8 @@ func (s *Store) MarkEpisodesUpTo(ctx context.Context, seasonID string, epNum int
 	if err != nil {
 		return nil, err
 	}
-	if seasonNum > 0 {
-		if err := s.recomputeSeriesStatusTx(ctx, tx, workID, seasonID, now); err != nil {
-			return nil, err
-		}
+	if err := s.recomputeSeriesStatusTx(ctx, tx, workID, seasonID, seasonNum, now); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -846,10 +985,8 @@ func (s *Store) MarkSeasonWatched(ctx context.Context, seasonID string, watched 
 	if err != nil {
 		return nil, err
 	}
-	if seasonNum > 0 {
-		if err := s.recomputeSeriesStatusTx(ctx, tx, workID, seasonID, now); err != nil {
-			return nil, err
-		}
+	if err := s.recomputeSeriesStatusTx(ctx, tx, workID, seasonID, seasonNum, now); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -857,8 +994,9 @@ func (s *Store) MarkSeasonWatched(ctx context.Context, seasonID string, watched 
 	return s.GetWorkDetail(ctx, workID)
 }
 
-// recomputeSeriesStatusTx rolls up regular episodes (season_number >= 1) to season and series status.
-func (s *Store) recomputeSeriesStatusTx(ctx context.Context, tx *sql.Tx, workID, seasonID, now string) error {
+// recomputeSeriesStatusTx rolls up episode watch states to season status (all seasons incl. Season 0)
+// and regular episodes (season_number >= 1) to parent series status (including demotion back to 'want').
+func (s *Store) recomputeSeriesStatusTx(ctx context.Context, tx *sql.Tx, workID, seasonID string, seasonNum int, now string) error {
 	var total, watched int
 	_ = tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(watched),0) FROM episodes WHERE season_id=? AND deleted_at IS NULL`, seasonID).Scan(&total, &watched)
 	if total > 0 {
@@ -871,6 +1009,9 @@ func (s *Store) recomputeSeriesStatusTx(ctx context.Context, tx *sql.Tx, workID,
 		_, _ = tx.ExecContext(ctx, `UPDATE seasons SET status=?, watch_count=CASE WHEN ?='watched' AND watch_count<1 THEN 1 ELSE watch_count END, updated_at=? WHERE id=?`, newSeaStatus, newSeaStatus, now, seasonID)
 	}
 
+	if seasonNum <= 0 {
+		return nil
+	}
 	var regTotal, regWatched int
 	_ = tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(watched),0) FROM episodes WHERE work_id=? AND season_number>=1 AND deleted_at IS NULL`, workID).Scan(&regTotal, &regWatched)
 	if regTotal > 0 {
@@ -880,6 +1021,8 @@ func (s *Store) recomputeSeriesStatusTx(ctx context.Context, tx *sql.Tx, workID,
 			_, _ = tx.ExecContext(ctx, `UPDATE works SET status='watched', watch_count=CASE WHEN watch_count<1 THEN 1 ELSE watch_count END, updated_at=? WHERE id=?`, now, workID)
 		} else if regWatched > 0 && curStatus != "dropped" {
 			_, _ = tx.ExecContext(ctx, `UPDATE works SET status='watching', updated_at=? WHERE id=?`, now, workID)
+		} else if regWatched == 0 && curStatus != "dropped" {
+			_, _ = tx.ExecContext(ctx, `UPDATE works SET status='want', updated_at=? WHERE id=?`, now, workID)
 		}
 	}
 	return nil
@@ -927,7 +1070,7 @@ func (s *Store) ListWorks(ctx context.Context, f WorkFilter) ([]WorkDTO, error) 
 	// Optional keyword filter via FTS5 / LIKE
 	var qSet map[string]bool
 	if q := strings.TrimSpace(f.Query); q != "" {
-		matched, err := s.searchWorkIDs(ctx, q, 200)
+		matched, err := s.searchWorkIDs(ctx, q, 2000)
 		if err != nil {
 			return nil, err
 		}
@@ -1110,16 +1253,22 @@ func (s *Store) loadWork(ctx context.Context, workID string, includeSeasons bool
 			w.HiddenFromContinue = hid == 1
 		}
 	} else {
-		// Aggregate media size & presence across episodes
+		// Aggregate media size & presence across active episodes
 		var totalBytes int64
 		var mfCount int
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(size_bytes),0) FROM media_files WHERE work_id=? AND episode_id IS NOT NULL AND status='active'`, w.ID).Scan(&mfCount, &totalBytes)
+		_ = s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*), COALESCE(SUM(m.size_bytes),0)
+			FROM media_files m JOIN episodes e ON e.id = m.episode_id AND e.deleted_at IS NULL
+			WHERE m.work_id=? AND m.status='active'`, w.ID).Scan(&mfCount, &totalBytes)
 		w.HasMedia = mfCount > 0
 		w.TotalSizeGB = FormatGB(totalBytes)
 
 		// Best sample media spec for series card display
 		var sampleEpID string
-		_ = s.db.QueryRowContext(ctx, `SELECT episode_id FROM media_files WHERE work_id=? AND episode_id IS NOT NULL AND status='active' ORDER BY height DESC, size_bytes DESC LIMIT 1`, w.ID).Scan(&sampleEpID)
+		_ = s.db.QueryRowContext(ctx, `
+			SELECT m.episode_id FROM media_files m JOIN episodes e ON e.id = m.episode_id AND e.deleted_at IS NULL
+			WHERE m.work_id=? AND m.status='active'
+			ORDER BY m.height DESC, m.size_bytes DESC LIMIT 1`, w.ID).Scan(&sampleEpID)
 		if sampleEpID != "" {
 			if mf, _ := s.loadMediaInfo(ctx, w.ID, sampleEpID); mf != nil {
 				mfCopy := *mf
@@ -1154,19 +1303,85 @@ func (s *Store) loadWork(ctx context.Context, workID string, includeSeasons bool
 	return &w, nil
 }
 
+// seriesHasZhSub returns true only when every active episode with media has at least one non-forced Chinese subtitle.
 func (s *Store) seriesHasZhSub(ctx context.Context, workID string) bool {
-	rows, err := s.db.QueryContext(ctx, `SELECT language, display_label FROM media_subtitles WHERE work_id=?`, workID)
+	type epMedia struct {
+		epID, mfID string
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.episode_id, m.id
+		FROM media_files m
+		JOIN episodes e ON e.id = m.episode_id AND e.deleted_at IS NULL
+		WHERE m.work_id=? AND m.status='active'`, workID)
 	if err != nil {
 		return false
 	}
-	defer rows.Close()
+	var list []epMedia
 	for rows.Next() {
-		var lang, label string
-		if rows.Scan(&lang, &label) == nil && IsZhLang(lang, label) {
-			return true
+		var item epMedia
+		if rows.Scan(&item.epID, &item.mfID) == nil {
+			list = append(list, item)
 		}
 	}
-	return false
+	rows.Close()
+	if len(list) == 0 {
+		return false
+	}
+	for _, item := range list {
+		subRows, err := s.db.QueryContext(ctx, `
+			SELECT language, display_label FROM media_subtitles
+			WHERE work_id=? AND episode_id=? AND is_forced=0 AND (source='external' OR media_file_id=?)`,
+			workID, item.epID, item.mfID)
+		if err != nil {
+			return false
+		}
+		foundZh := false
+		for subRows.Next() {
+			var lang, label string
+			if subRows.Scan(&lang, &label) == nil && IsZhLang(lang, label) {
+				foundZh = true
+				break
+			}
+		}
+		subRows.Close()
+		if !foundZh {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveDefaultEpisode picks the best playable episode for a series when episodeId is omitted:
+// active_episode_id (if playable) -> first unwatched playable regular episode -> first playable episode.
+func (s *Store) ResolveDefaultEpisode(ctx context.Context, workID string) (string, error) {
+	var activeEp string
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(active_episode_id,'') FROM works WHERE id=? AND deleted_at IS NULL`, workID).Scan(&activeEp)
+	if activeEp != "" {
+		var cnt int
+		if s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM media_files m JOIN episodes e ON e.id = m.episode_id AND e.deleted_at IS NULL
+			WHERE m.work_id=? AND m.episode_id=? AND m.status='active'`, workID, activeEp).Scan(&cnt) == nil && cnt > 0 {
+			return activeEp, nil
+		}
+	}
+	var epID string
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT e.id FROM episodes e
+		JOIN media_files m ON m.episode_id = e.id AND m.status='active'
+		WHERE e.work_id=? AND e.deleted_at IS NULL AND e.watched=0
+		ORDER BY CASE WHEN e.season_number=0 THEN 999999 ELSE e.season_number END ASC, e.episode_number ASC
+		LIMIT 1`, workID).Scan(&epID); err == nil && epID != "" {
+		return epID, nil
+	}
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT e.id FROM episodes e
+		JOIN media_files m ON m.episode_id = e.id AND m.status='active'
+		WHERE e.work_id=? AND e.deleted_at IS NULL
+		ORDER BY CASE WHEN e.season_number=0 THEN 999999 ELSE e.season_number END ASC, e.episode_number ASC
+		LIMIT 1`, workID).Scan(&epID); err == nil && epID != "" {
+		return epID, nil
+	}
+	return "", ErrNotFound("该剧集当前为「仅档案」态，尚未绑定可播分集原件")
 }
 
 func (s *Store) loadWorkCredits(ctx context.Context, workID string) []WorkCreditDTO {
@@ -1199,7 +1414,7 @@ func (s *Store) loadSeasons(ctx context.Context, workID string) []SeasonDTO {
 	if err != nil {
 		return []SeasonDTO{}
 	}
-	var seasons []SeasonDTO
+	seasons := []SeasonDTO{}
 	for rows.Next() {
 		var sea SeasonDTO
 		var posterPath string
@@ -1229,7 +1444,7 @@ func (s *Store) loadSeasons(ctx context.Context, workID string) []SeasonDTO {
 		if err != nil {
 			continue
 		}
-		var eps []EpisodeDTO
+		eps := []EpisodeDTO{}
 		for epRows.Next() {
 			var ep EpisodeDTO
 			var stillPath string
@@ -1394,7 +1609,7 @@ func (s *Store) loadMediaInfo(ctx context.Context, workID, episodeID string) (*M
 				if sub.Format != "PGS" && sub.Format != "VOBSUB" {
 					sub.DownloadURL = s.prefixURL(fmt.Sprintf("/api/media/%s/subtitles/%s", mf.MediaID, sub.ID))
 				}
-				if IsZhLang(sub.Lang, sub.Label) {
+				if !sub.Forced && IsZhLang(sub.Lang, sub.Label) {
 					mf.HasZhSub = true
 				}
 				mf.Subtitles = append(mf.Subtitles, sub)
@@ -1649,7 +1864,9 @@ func (s *Store) ReleaseWorksMedia(ctx context.Context, workIDs []string) (int64,
 
 func (s *Store) SoftDeleteWork(ctx context.Context, workID string) error {
 	// First release any active media to trash, then soft-delete the work record.
-	_, _, _ = s.ReleaseWorksMedia(ctx, []string{workID})
+	if _, _, err := s.ReleaseWorksMedia(ctx, []string{workID}); err != nil {
+		return err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

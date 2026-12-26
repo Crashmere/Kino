@@ -27,7 +27,8 @@ export function PosterCard({
   onMove,
   subtitleOverride,
 }: PosterCardProps) {
-  const director = work.credits.find((c) => c.role === '导演') ?? work.credits[0];
+  const credits = work.credits ?? [];
+  const director = credits.find((c) => c.role === '导演') ?? credits[0];
   const specLabel = work.hasMedia ? (work.media?.resolution ?? '已入库') : '仅档案';
   const coverSrc = work.posterUrl || work.backdropUrl;
 

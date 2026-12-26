@@ -14,7 +14,7 @@ import { kinoApi } from '../api/client';
 import { BlurSwap, CollapsibleRegion, RollingNumber, useSlidingIndicator } from '../core/motion';
 import { useKino } from '../core/store';
 import { uploadFileResumable } from '../core/uploader';
-import type { BackgroundJob, LocalMountItem } from '../types';
+import type { BackgroundJob, LocalMountItem, Work } from '../types';
 
 function bytesToGB(b?: number): number {
   return (b ?? 0) / (1024 ** 3);
@@ -22,6 +22,8 @@ function bytesToGB(b?: number): number {
 
 export function OperationsView() {
   const {
+    route,
+    loading,
     works,
     exports,
     tokens,
@@ -40,17 +42,26 @@ export function OperationsView() {
     notify,
   } = useKino();
 
-  const [tab, setTab] = useState<'import' | 'tasks' | 'storage' | 'trash'>('import');
-  const [importSource, setImportSource] = useState<'local' | 'remote'>('local');
+  const [tab, setTab] = useState<'import' | 'tasks' | 'storage' | 'trash'>(() =>
+    route.opsTab && route.opsTab !== 'upload' ? route.opsTab : 'import',
+  );
+  const [importSource, setImportSource] = useState<'local' | 'remote'>(() =>
+    route.opsTab === 'upload' ? 'remote' : 'local',
+  );
   const [mountPathInput, setMountPathInput] = useState('/mnt');
   const [localItems, setLocalItems] = useState<LocalMountItem[]>([]);
+  const [localReplaceMap, setLocalReplaceMap] = useState<Record<string, boolean>>({});
   const [scanning, setScanning] = useState(false);
   const [expandedMountId, setExpandedMountId] = useState<string | null>(null);
 
   // Remote browser 64 MiB chunked upload state
   const [remoteUpload, setRemoteUpload] = useState<{ name: string; pct: number; speed: number; stage: string } | null>(null);
-  const [targetWorkId, setTargetWorkId] = useState('');
-  const [replaceMode, setReplaceMode] = useState(false);
+  const [targetWorkId, setTargetWorkId] = useState(() => route.opsTargetWorkId ?? '');
+  const [targetEpisodeId, setTargetEpisodeId] = useState('');
+  const [targetSeriesDetail, setTargetSeriesDetail] = useState<Work | null>(null);
+  const [loadingTargetDetail, setLoadingTargetDetail] = useState(false);
+  const [replaceMode, setReplaceMode] = useState(() => Boolean(route.opsReplace));
+  const uploadAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fontInputRef = useRef<HTMLInputElement>(null);
 
@@ -67,20 +78,124 @@ export function OperationsView() {
   useSlidingIndicator(opsPillRef, tab);
   useSlidingIndicator(srcPillRef, importSource);
 
+  // Sync route pre-selection (e.g. "显式替换视频原件" from WorkDetailView)
+  useEffect(() => {
+    if (route.page !== 'ops') return;
+    if (route.opsTab === 'upload') {
+      setTab('import');
+      setImportSource('remote');
+    } else if (route.opsTab) {
+      setTab(route.opsTab);
+    }
+    if (route.opsTargetWorkId !== undefined) {
+      setTargetWorkId(route.opsTargetWorkId);
+    }
+    if (route.opsReplace !== undefined) {
+      setReplaceMode(route.opsReplace);
+    }
+  }, [route.page, route.opsTab, route.opsTargetWorkId, route.opsReplace]);
+
+  // Cleanup in-flight upload & timers on unmount
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+      if (armTimerRef.current) window.clearTimeout(armTimerRef.current);
+    };
+  }, []);
+
+  // Load full series detail when a series work is selected for remote upload
+  const selectedTargetWork = useMemo(
+    () => works.find((w) => w.id === targetWorkId) ?? null,
+    [works, targetWorkId],
+  );
+  const targetSeriesEpisodes = useMemo(
+    () =>
+      (targetSeriesDetail?.seasons ?? [])
+        .slice()
+        .sort((a, b) => a.seasonNumber - b.seasonNumber)
+        .flatMap((s) => s.episodes ?? []),
+    [targetSeriesDetail],
+  );
+
+  useEffect(() => {
+    setTargetEpisodeId('');
+    setTargetSeriesDetail(null);
+    if (!targetWorkId || selectedTargetWork?.kind !== 'series') {
+      setLoadingTargetDetail(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    setLoadingTargetDetail(true);
+    kinoApi
+      .getWorkDetail(targetWorkId, ctrl.signal)
+      .then((res) => {
+        setTargetSeriesDetail(res.work);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoadingTargetDetail(false);
+      });
+    return () => ctrl.abort();
+  }, [targetWorkId, selectedTargetWork?.kind]);
+
   useEffect(() => {
     void refreshOps();
+    kinoApi.latestShaAudit().then((r) => setAuditJob(r.job)).catch(() => {});
   }, [refreshOps]);
 
-  // Poll ops while any background job is queued/running
+  // Refresh full catalog when local_import or preprocess jobs transition to succeeded
+  const jobTrackerInitRef = useRef(false);
+  const prevJobStatusRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (loading) return;
+    if (!jobTrackerInitRef.current) {
+      jobTrackerInitRef.current = true;
+      const init = new Map<string, string>();
+      for (const j of jobs) init.set(j.id, j.status);
+      prevJobStatusRef.current = init;
+      return;
+    }
+    const prev = prevJobStatusRef.current;
+    let transitionedToSucceeded = false;
+    for (const j of jobs) {
+      if (
+        (j.kind === 'local_import' || j.kind === 'preprocess') &&
+        j.status === 'succeeded' &&
+        prev.get(j.id) !== 'succeeded'
+      ) {
+        transitionedToSucceeded = true;
+      }
+    }
+    const next = new Map<string, string>();
+    for (const j of jobs) next.set(j.id, j.status);
+    prevJobStatusRef.current = next;
+    if (transitionedToSucceeded) {
+      void refreshAll();
+    }
+  }, [loading, jobs, refreshAll]);
+
+  // Poll ops while any background job (including SHA audit) is queued/running
   const hasActiveJobs = useMemo(
-    () => jobs.some((j) => j.status === 'queued' || j.status === 'running') || exports.some((e) => e.status === 'encoding'),
-    [jobs, exports],
+    () =>
+      jobs.some((j) => j.status === 'queued' || j.status === 'running') ||
+      exports.some((e) => e.status === 'encoding') ||
+      auditJob?.status === 'queued' ||
+      auditJob?.status === 'running',
+    [jobs, exports, auditJob?.status],
   );
   useEffect(() => {
     if (!hasActiveJobs) return;
     const id = window.setInterval(() => {
       void refreshOps();
-      kinoApi.latestShaAudit().then((r) => setAuditJob(r.job)).catch(() => {});
+      kinoApi
+        .latestShaAudit()
+        .then((r) => {
+          setAuditJob(r.job);
+          if (r.job && r.job.status !== 'queued' && r.job.status !== 'running') {
+            void refreshOps();
+          }
+        })
+        .catch(() => {});
     }, 2000);
     return () => window.clearInterval(id);
   }, [hasActiveJobs, refreshOps]);
@@ -136,6 +251,7 @@ export function OperationsView() {
         title: item.detectedTitle,
         year: item.detectedYear,
         transferMode: 'copy', // Default read-only streaming copy to protect external drives
+        replace: Boolean(localReplaceMap[item.id]),
       });
       setLocalItems((prev) => prev.filter((x) => x.id !== item.id));
       await refreshOps();
@@ -145,15 +261,26 @@ export function OperationsView() {
     }
   };
 
+  const seriesEpisodeMissing = selectedTargetWork?.kind === 'series' && !targetEpisodeId;
+
   const handleSelectRemoteFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0 || remoteUpload) return;
     const file = fileList[0];
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (selectedTargetWork?.kind === 'series' && !targetEpisodeId) {
+      notify('剧集绑定或替换上传前，请先选择目标单集');
+      return;
+    }
+    const ctrl = new AbortController();
+    uploadAbortRef.current = ctrl;
     setRemoteUpload({ name: file.name, pct: 0, speed: 0, stage: '初始化断点分片会话…' });
     try {
       await uploadFileResumable({
         file,
         targetWorkId: targetWorkId || undefined,
+        targetEpisodeId: selectedTargetWork?.kind === 'series' ? targetEpisodeId : undefined,
         mode: targetWorkId ? (replaceMode ? 'replace' : 'bind') : 'create',
+        signal: ctrl.signal,
         onProgress: ({ pct, speedMBps, stage }) => {
           setRemoteUpload({ name: file.name, pct, speed: speedMBps, stage });
         },
@@ -163,8 +290,13 @@ export function OperationsView() {
       notify(`分片上传完成并通过完整 SHA-256 校验：${file.name}`);
     } catch (e) {
       setRemoteUpload(null);
-      notify(e instanceof Error ? e.message : '分片上传中断（可重选同一文件从断点续传）');
+      if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) {
+        notify('已取消分片上传（重选同一文件可从断点继续）');
+      } else {
+        notify(e instanceof Error ? e.message : '分片上传中断（可重选同一文件从断点续传）');
+      }
     } finally {
+      if (uploadAbortRef.current === ctrl) uploadAbortRef.current = null;
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -187,7 +319,11 @@ export function OperationsView() {
     try {
       const job = await kinoApi.startShaAudit();
       setAuditJob(job);
-      await refreshOps();
+      const [latest] = await Promise.all([
+        kinoApi.latestShaAudit().catch(() => null),
+        refreshOps(),
+      ]);
+      if (latest?.job) setAuditJob(latest.job);
       notify('已启动 nas 原件存在性与 SHA-256 完整性巡检');
     } catch (e) {
       notify(e instanceof Error ? e.message : '启动巡检失败');
@@ -358,9 +494,17 @@ export function OperationsView() {
                             <div style={{ padding: '12px 16px 16px', borderTop: '1px solid var(--k-hairline)', display: 'flex', flexDirection: 'column', gap: 12, fontSize: 12.5 }}>
                               <div className="k-mono" style={{ color: 'var(--k-text-3)', fontSize: 11.5 }}>{item.path}</div>
                               <div style={{ color: 'var(--k-text-2)' }}>
-                                同目录检测：{item.subtitlesDetected.length > 0 ? item.subtitlesDetected.join(' · ') : '无同目录外挂字幕'}
+                                同目录检测：{(item.subtitlesDetected ?? []).length > 0 ? (item.subtitlesDetected ?? []).join(' · ') : '无同目录外挂字幕'}
                                 {item.fontsDetected && ' · 检测到配套 ASS 字体目录'}
                               </div>
+                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: item.targetWorkId ? 'var(--k-gold)' : 'var(--k-text-2)' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(localReplaceMap[item.id])}
+                                  onChange={(e) => setLocalReplaceMap((prev) => ({ ...prev, [item.id]: e.target.checked }))}
+                                />
+                                {item.targetWorkId ? '显式替换已匹配作品的旧原件（保留高光/评分/字幕）' : '若目标已有原件则显式替换（保留高光/评分/字幕）'}
+                              </label>
                               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
                                 <span style={{ fontSize: 12, color: 'var(--k-success)' }}>
                                   {item.sameFs ? '同文件系统：支持流式拷入并校验 SHA-256' : '跨盘只读流式拷入 data/media/ 并校验 SHA-256（外接硬盘保持只读）'}
@@ -404,10 +548,36 @@ export function OperationsView() {
                     <option value="">新建作品并直接导入</option>
                     {works.map((w) => (
                       <option key={w.id} value={w.id}>
-                        {w.title} ({w.hasMedia ? '已有片源' : '仅档案'})
+                        {w.title} ({w.kind === 'series' ? '剧集 · ' : ''}{w.hasMedia ? '已有片源' : '仅档案'})
                       </option>
                     ))}
                   </select>
+                  {selectedTargetWork?.kind === 'series' && (
+                    <select
+                      aria-label="绑定目标单集"
+                      className="k-input"
+                      style={{ maxWidth: 300 }}
+                      value={targetEpisodeId}
+                      disabled={loadingTargetDetail}
+                      onChange={(e) => setTargetEpisodeId(e.target.value)}
+                    >
+                      <option value="">
+                        {loadingTargetDetail
+                          ? '正在加载剧集分集…'
+                          : targetSeriesEpisodes.length > 0
+                            ? '请选择目标单集（必选）'
+                            : '该剧集暂无单集，请改用本地整季直导'}
+                      </option>
+                      {targetSeriesEpisodes.map((ep) => (
+                        <option key={ep.id} value={ep.id}>
+                          {ep.seasonNumber === 0
+                            ? `SP${String(ep.episodeNumber).padStart(2, '0')}`
+                            : `S${ep.seasonNumber}E${String(ep.episodeNumber).padStart(2, '0')}`}{' '}
+                          · {ep.title} ({ep.hasMedia ? '已有片源' : '缺片源'})
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   {targetWorkId && (
                     <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--k-text-2)' }}>
                       <input type="checkbox" checked={replaceMode} onChange={(e) => setReplaceMode(e.target.checked)} />
@@ -457,12 +627,34 @@ export function OperationsView() {
                       <div style={{ height: 6, borderRadius: 99, background: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}>
                         <div style={{ width: `${remoteUpload.pct}%`, height: '100%', background: 'var(--k-accent)', transition: 'width 200ms ease' }} />
                       </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>{remoteUpload.stage}</div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                        <span style={{ fontSize: 11.5, color: 'var(--k-text-3)' }}>{remoteUpload.stage}</span>
+                        <button
+                          type="button"
+                          className="k-btn-danger-soft motion-press"
+                          style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+                          onClick={() => uploadAbortRef.current?.abort()}
+                        >
+                          取消上传
+                        </button>
+                      </div>
                     </div>
                   ) : (
-                    <button type="button" className="k-btn-ivory motion-press" onClick={() => fileInputRef.current?.click()}>
-                      选择本地视频文件分片上传
-                    </button>
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="k-btn-ivory motion-press"
+                        disabled={seriesEpisodeMissing}
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        选择本地视频文件分片上传
+                      </button>
+                      {seriesEpisodeMissing && (
+                        <span style={{ fontSize: 12, color: 'var(--k-gold)' }}>
+                          请先在上方选择该剧集的目标单集后再上传
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -548,9 +740,13 @@ export function OperationsView() {
                       className="k-btn-glass motion-press"
                       style={{ height: 34, flexShrink: 0 }}
                       onClick={async () => {
-                        await kinoApi.retryJob(j.id);
-                        await refreshOps();
-                        notify('已重新入队预处理');
+                        try {
+                          await kinoApi.retryJob(j.id);
+                          await refreshOps();
+                          notify('已重新入队预处理');
+                        } catch (e) {
+                          notify(e instanceof Error ? e.message : '重跑预处理失败');
+                        }
                       }}
                     >
                       <RefreshCw size={13} /> 重试

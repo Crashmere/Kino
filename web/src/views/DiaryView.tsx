@@ -287,12 +287,12 @@ export function DiaryView() {
 
             <div style={{ padding: 24, borderRadius: 'var(--k-radius-lg)', background: 'var(--k-surface)', display: 'flex', flexDirection: 'column', gap: 16 }}>
               <h3 style={{ fontSize: 14.5, fontWeight: 600 }}>年度常看导演与类型</h3>
-              {(annual?.topDirectors.length ?? 0) === 0 ? (
+              {(annual?.topDirectors ?? []).length === 0 ? (
                 <div style={{ fontSize: 12.5, color: 'var(--k-text-3)' }}>暂无年度导演统计</div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 14, fontSize: 13 }}>
-                  {annual!.topDirectors.map((d, idx) => {
-                    const maxC = annual!.topDirectors[0]?.count || 1;
+                  {(annual?.topDirectors ?? []).map((d, idx) => {
+                    const maxC = annual?.topDirectors?.[0]?.count || 1;
                     return (
                       <button
                         key={d.personId}
@@ -315,9 +315,9 @@ export function DiaryView() {
                   })}
                 </div>
               )}
-              {(annual?.genres.length ?? 0) > 0 && (
+              {(annual?.genres ?? []).length > 0 && (
                 <div style={{ paddingTop: 12, borderTop: '1px solid var(--k-hairline)', fontSize: 12, color: 'var(--k-text-2)', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                  {annual!.genres.map((g, i) => (
+                  {(annual?.genres ?? []).map((g, i) => (
                     <span key={g.name}>{i > 0 ? '· ' : ''}{g.name} {g.pct}%</span>
                   ))}
                 </div>
@@ -325,7 +325,7 @@ export function DiaryView() {
             </div>
           </div>
 
-          {(annual?.starredHighlights.length ?? 0) > 0 && (
+          {(annual?.starredHighlights ?? []).length > 0 && (
             <div className="section-block">
               <div className="section-head">
                 <h3 className="section-title">{year} 年度精选高光墙</h3>
@@ -334,7 +334,7 @@ export function DiaryView() {
                 </button>
               </div>
               <div className="highlights-grid">
-                {annual!.starredHighlights.slice(0, 3).map((h) => (
+                {(annual?.starredHighlights ?? []).slice(0, 3).map((h) => (
                   <article key={h.id} className="hl-still-card" onClick={() => navigate({ page: 'player', id: h.workId, episodeId: h.episodeId, startSec: h.timestampSec })}>
                     <div className="hl-still-frame">
                       <img src={h.stillUrl} alt={h.quoteZh} />

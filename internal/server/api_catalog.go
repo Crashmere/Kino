@@ -40,6 +40,8 @@ func (s *Server) registerCatalogRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/collections/{id}", s.apiPatchCollection)
 	mux.HandleFunc("DELETE /api/collections/{id}", s.apiDeleteCollection)
 	mux.HandleFunc("PUT /api/collections/{id}/order", s.apiReorderCollection)
+	mux.HandleFunc("POST /api/collections/{id}/items", s.apiAddCollectionItems)
+	mux.HandleFunc("DELETE /api/collections/{id}/items/{workId}", s.apiRemoveCollectionItem)
 
 	mux.HandleFunc("GET /api/search", s.apiSearch)
 	mux.HandleFunc("POST /api/roll", s.apiRoll)
@@ -149,6 +151,7 @@ func (s *Server) apiBatchWorks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiUploadWorkArtwork(w http.ResponseWriter, r *http.Request) {
 	workID := r.PathValue("id")
 	kind := r.PathValue("kind")
+	const maxBytes = 30 << 20
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		handleErr(w, store.ErrBadRequest("INVALID_UPLOAD", "无法解析封面上传表单"))
 		return
@@ -159,9 +162,13 @@ func (s *Server) apiUploadWorkArtwork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 30<<20))
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		handleErr(w, err)
+		return
+	}
+	if int64(len(raw)) > maxBytes {
+		handleErr(w, store.ErrPayloadTooLarge("ARTWORK_TOO_LARGE", "封面图片超过 30 MiB 限制"))
 		return
 	}
 	rel, err := s.ingest.AttachArtworkBytes(r.Context(), workID, "", kind, hdr.Filename, raw)
@@ -178,11 +185,15 @@ func (s *Server) apiUploadWorkArtwork(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiUploadEpisodeStill(w http.ResponseWriter, r *http.Request) {
 	epID := r.PathValue("id")
 	var workID string
-	if err := s.store.DB().QueryRowContext(r.Context(), `SELECT work_id FROM episodes WHERE id=?`, epID).Scan(&workID); err != nil {
+	if err := s.store.DB().QueryRowContext(r.Context(), `
+		SELECT e.work_id FROM episodes e
+		JOIN works w ON w.id = e.work_id
+		WHERE e.id=? AND e.deleted_at IS NULL AND w.deleted_at IS NULL`, epID).Scan(&workID); err != nil {
 		handleErr(w, store.ErrNotFound("单集不存在"))
 		return
 	}
-	if err := r.ParseMultipartForm(20 << 20); err != nil {
+	const maxBytes = 20 << 20
+	if err := r.ParseMultipartForm(22 << 20); err != nil {
 		handleErr(w, store.ErrBadRequest("INVALID_UPLOAD", "无法解析剧照表单"))
 		return
 	}
@@ -192,9 +203,13 @@ func (s *Server) apiUploadEpisodeStill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 20<<20))
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		handleErr(w, err)
+		return
+	}
+	if int64(len(raw)) > maxBytes {
+		handleErr(w, store.ErrPayloadTooLarge("STILL_TOO_LARGE", "单集剧照超过 20 MiB 限制"))
 		return
 	}
 	rel, err := s.ingest.AttachArtworkBytes(r.Context(), workID, epID, "still", hdr.Filename, raw)
@@ -210,12 +225,13 @@ func (s *Server) apiUploadEpisodeStill(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiServeArtwork(w http.ResponseWriter, r *http.Request) {
 	rel := filepath.Clean(r.PathValue("path"))
-	if strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		http.NotFound(w, r)
 		return
 	}
 	abs := filepath.Join(s.cfg.ArtworkDir(), rel)
-	if _, err := os.Stat(abs); err != nil {
+	fi, err := os.Stat(abs)
+	if err != nil || fi.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
@@ -255,7 +271,10 @@ func (s *Server) apiMarkSeasonWatched(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Watched *bool `json:"watched"`
 	}
-	_ = decodeJSON(r, &in)
+	if err := decodeOptionalJSON(r, &in); err != nil {
+		handleErr(w, err)
+		return
+	}
 	watched := true
 	if in.Watched != nil {
 		watched = *in.Watched
@@ -416,6 +435,42 @@ func (s *Server) apiReorderCollection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, col)
 }
 
+func (s *Server) apiAddCollectionItems(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		WorkIDs []string `json:"workIds"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		handleErr(w, err)
+		return
+	}
+	colID := r.PathValue("id")
+	if err := s.store.AddWorksToCollection(r.Context(), colID, in.WorkIDs); err != nil {
+		handleErr(w, err)
+		return
+	}
+	col, err := s.store.GetCollection(r.Context(), colID)
+	if err != nil {
+		handleErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, col)
+}
+
+func (s *Server) apiRemoveCollectionItem(w http.ResponseWriter, r *http.Request) {
+	colID := r.PathValue("id")
+	workID := r.PathValue("workId")
+	if err := s.store.RemoveWorkFromCollection(r.Context(), colID, workID); err != nil {
+		handleErr(w, err)
+		return
+	}
+	col, err := s.store.GetCollection(r.Context(), colID)
+	if err != nil {
+		handleErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, col)
+}
+
 func (s *Server) apiSearch(w http.ResponseWriter, r *http.Request) {
 	res, err := s.store.GlobalSearch(r.Context(), r.URL.Query().Get("q"))
 	if err != nil {
@@ -431,7 +486,10 @@ func (s *Server) apiRoll(w http.ResponseWriter, r *http.Request) {
 		PoolIDs    []string         `json:"poolIds"`
 		ExcludeIDs []string         `json:"excludeIds"`
 	}
-	_ = decodeJSON(r, &in)
+	if err := decodeOptionalJSON(r, &in); err != nil {
+		handleErr(w, err)
+		return
+	}
 	picked, poolCount, err := s.store.RollWork(r.Context(), in.Filter, in.PoolIDs, in.ExcludeIDs)
 	if err != nil {
 		handleErr(w, err)

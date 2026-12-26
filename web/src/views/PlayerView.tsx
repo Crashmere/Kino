@@ -23,7 +23,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { kinoApi } from '../api/client';
+import { API_PREFIX, kinoApi } from '../api/client';
 import { AnchoredPopover } from '../components/AnchoredPopover';
 import { DialogueStitchDialog } from '../components/DialogueStitchDialog';
 import { WorkbenchDialog } from '../components/WorkbenchDialog';
@@ -69,7 +69,7 @@ export function PlayerView({
   episodeId?: string;
   startSec?: number;
 }) {
-  const { works, highlights, goBack, navigate, refreshWork, refreshAll, notify } = useKino();
+  const { works, highlights, commandOpen, goBack, navigate, refreshWork, refreshAll, notify } = useKino();
 
   const [workDetail, setWorkDetail] = useState<Work | null>(() => works.find((w) => w.id === workId) ?? null);
   const work = workDetail ?? works.find((w) => w.id === workId);
@@ -77,12 +77,23 @@ export function PlayerView({
   const [plan, setPlan] = useState<PlaybackPlan | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const [planLoading, setPlanLoading] = useState(true);
+  const [planNonce, setPlanNonce] = useState(0);
+  const [sessionStopped, setSessionStopped] = useState(false);
+  const sessionStoppedRef = useRef(false);
 
+  const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const jassubRef = useRef<JASSUB | null>(null);
+  const [jassubReady, setJassubReady] = useState(false);
   const sessionIdRef = useRef<string>('');
   const hlsBaseOffsetRef = useRef<number>(0);
+  const [hlsBaseOffset, setHlsBaseOffset] = useState<number>(0);
+
+  const updateHlsBaseOffset = useCallback((val: number) => {
+    hlsBaseOffsetRef.current = val;
+    setHlsBaseOffset(val);
+  }, []);
 
   // Web Audio chain refs (DynamicsCompressorNode + GainNode)
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -97,12 +108,20 @@ export function PlayerView({
   const [prevSec, setPrevSec] = useState<number | null>(null);
 
   const [speedIdx, setSpeedIdx] = useState(2); // 1.0x
-  const [qualityId, setQualityId] = useState<string>('');
+  // Separate user-requested track/quality from server-selected defaults to avoid double FFmpeg spawns
+  const [reqQuality, setReqQuality] = useState<string>('');
+  const [reqAudioId, setReqAudioId] = useState<string>('');
+  const [reqSubForPlan, setReqSubForPlan] = useState<string | undefined>(undefined);
   const [fitIdx, setFitIdx] = useState(0);
-  const [audioId, setAudioId] = useState<string>('');
   const [subId, setSubId] = useState<string>('');
   const [secondarySubId, setSecondarySubId] = useState<string>('');
+  const secondarySubDirtyRef = useRef(false);
   const [subOffset, setSubOffset] = useState<number>(0);
+  const subOffsetRef = useRef<number>(0);
+  subOffsetRef.current = subOffset;
+
+  const activeQuality = reqQuality || plan?.activeQuality || '';
+  const activeAudioId = reqAudioId || plan?.selectedAudioId || '';
 
   // Real parsed cues for primary & secondary text subtitles
   const [cues, setCues] = useState<SubtitleLine[]>([]);
@@ -123,8 +142,11 @@ export function PlayerView({
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [drawerTab, setDrawerTab] = useState<'lines' | 'hl'>('lines');
   const [mobileTab, setMobileTab] = useState<'lines' | 'hl' | 'night'>('lines');
+  const [isDesktopFs, setIsDesktopFs] = useState(false);
   const [mobileLandFs, setMobileLandFs] = useState(false);
   const [iosNativeFallback, setIosNativeFallback] = useState(false);
+  const supportsWebkitFs =
+    typeof HTMLVideoElement !== 'undefined' && 'webkitEnterFullscreen' in HTMLVideoElement.prototype;
   const [locked, setLocked] = useState(false);
   const [temp2x, setTemp2x] = useState(false);
   const [gestureText, setGestureText] = useState<string | null>(null);
@@ -160,8 +182,10 @@ export function PlayerView({
   const drawerTabsRef = useRef<HTMLDivElement>(null);
   useSlidingIndicator(drawerTabsRef, drawerTab);
 
-  // Continuous played seconds tracker for anti-accidental-seek completion guard
+  // Continuous played seconds tracker & completion guard (prevents post-completion 99% rewatch overwrite)
   const playedDeltaRef = useRef<number>(0);
+  const completedThisSessionRef = useRef<boolean>(false);
+  const flushInFlightRef = useRef<boolean>(false);
   const curSecRef = useRef<number>(curSec);
   curSecRef.current = curSec;
   const durationRef = useRef<number>(durationSec);
@@ -172,39 +196,6 @@ export function PlayerView({
     if (!workId) return;
     kinoApi.getWorkDetail(workId).then((r) => setWorkDetail(r.work)).catch(() => {});
   }, [workId]);
-
-  // Same-origin playback lease across tabs
-  const leaseRef = useRef<PlaybackLease | null>(null);
-  useEffect(() => {
-    const lease = new PlaybackLease((otherTitle) => {
-      videoRef.current?.pause();
-      if (sessionIdRef.current) {
-        void kinoApi.closeSession(sessionIdRef.current);
-      }
-      notify(`已在另一标签页播放《${otherTitle}》，当前标签页已自动暂停`);
-    });
-    leaseRef.current = lease;
-    return () => lease.close();
-  }, [notify]);
-
-  // Determine next episode & optional Season 0 SP hint for series
-  const { currentEp, nextEp, insertedSp } = useMemo(() => {
-    if (!work || work.kind !== 'series' || !work.seasons) {
-      return { currentEp: null as Episode | null, nextEp: null as Episode | null, insertedSp: null as Episode | null };
-    }
-    const regularEps = work.seasons
-      .filter((s) => s.seasonNumber > 0)
-      .sort((a, b) => a.seasonNumber - b.seasonNumber)
-      .flatMap((s) => s.episodes);
-    const spEps = work.seasons.find((s) => s.seasonNumber === 0)?.episodes ?? [];
-    const allEps = [...regularEps, ...spEps];
-    const cur = allEps.find((e) => e.id === episodeId) ?? regularEps[0] ?? null;
-    if (!cur) return { currentEp: null, nextEp: null, insertedSp: null };
-    const idx = regularEps.findIndex((e) => e.id === cur.id);
-    const next = idx >= 0 && idx + 1 < regularEps.length ? regularEps[idx + 1] : null;
-    const sp = spEps.find((s) => s.insertAfter?.season === cur.seasonNumber && s.insertAfter.episode === cur.episodeNumber) ?? null;
-    return { currentEp: cur, nextEp: next, insertedSp: sp };
-  }, [work, episodeId]);
 
   const stopActiveSession = useCallback(() => {
     if (hlsRef.current) {
@@ -217,27 +208,90 @@ export function PlayerView({
     }
   }, []);
 
-  // Request playback plan (L1 / L1_EXPORT / L2 / L3) whenever work, episode, quality, audio, or PGS sub changes
-  const activeSubObj = plan?.subtitles.find((s) => s.id === subId);
-  const pgsSubTrigger = activeSubObj && (activeSubObj.format === 'PGS' || activeSubObj.format === 'VOBSUB') ? activeSubObj.id : '';
+  const haltSessionForPause = useCallback(() => {
+    stopActiveSession();
+    sessionStoppedRef.current = true;
+    setSessionStopped(true);
+  }, [stopActiveSession]);
+
+  // Same-origin playback lease across tabs
+  const leaseRef = useRef<PlaybackLease | null>(null);
+  useEffect(() => {
+    const lease = new PlaybackLease((otherTitle) => {
+      videoRef.current?.pause();
+      haltSessionForPause();
+      notify(`已在另一标签页播放《${otherTitle}》，当前标签页已自动暂停`);
+    });
+    leaseRef.current = lease;
+    return () => lease.close();
+  }, [haltSessionForPause, notify]);
+
+  // Sync desktop native Fullscreen state
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsDesktopFs(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Determine current/next episode & optional Season 0 SP hint for series
+  const { currentEp, nextEp, insertedSp } = useMemo(() => {
+    if (!work || work.kind !== 'series') {
+      return { currentEp: null as Episode | null, nextEp: null as Episode | null, insertedSp: null as Episode | null };
+    }
+    const seasons = work.seasons ?? [];
+    const regularEps = seasons
+      .filter((s) => s.seasonNumber > 0)
+      .sort((a, b) => a.seasonNumber - b.seasonNumber)
+      .flatMap((s) => s.episodes ?? []);
+    const spEps = seasons.find((s) => s.seasonNumber === 0)?.episodes ?? [];
+    const allEps = [...regularEps, ...spEps];
+    const targetEpId = plan?.episodeId || episodeId || work.activeEpisodeId;
+    const cur =
+      (targetEpId ? allEps.find((e) => e.id === targetEpId) : undefined) ??
+      regularEps.find((e) => e.hasMedia) ??
+      regularEps[0] ??
+      allEps[0] ??
+      null;
+    if (!cur) return { currentEp: null, nextEp: null, insertedSp: null };
+    const idx = regularEps.findIndex((e) => e.id === cur.id);
+    const next = idx >= 0 && idx + 1 < regularEps.length ? regularEps[idx + 1] : null;
+    const sp = spEps.find((s) => s.insertAfter?.season === cur.seasonNumber && s.insertAfter.episode === cur.episodeNumber) ?? null;
+    return { currentEp: cur, nextEp: next, insertedSp: sp };
+  }, [work, episodeId, plan?.episodeId]);
+
+  const activeEpisodeId = plan?.episodeId || episodeId || currentEp?.id || undefined;
+  const activeEpisodeIdRef = useRef<string | undefined>(activeEpisodeId);
+  activeEpisodeIdRef.current = activeEpisodeId;
+
+  useEffect(() => {
+    completedThisSessionRef.current = false;
+  }, [workId, activeEpisodeId]);
+
+  // Request playback plan (L1 / L1_EXPORT / L2 / L3) whenever work, episode, requested quality/audio/graphic sub, or re-plan nonce changes
+  const activeSubObj = (plan?.subtitles ?? []).find((s) => s.id === subId);
 
   useEffect(() => {
     if (!workId) return;
     let cancelled = false;
     setPlanLoading(true);
     setPlanError(null);
+    sessionStoppedRef.current = false;
+    setSessionStopped(false);
     stopActiveSession();
 
     const initialStart = startSec ?? (work?.kind === 'series' ? currentEp?.progressSec ?? 0 : work?.activeProgressSec ?? 0);
     const resumeFrom = curSecRef.current > 2 ? curSecRef.current : initialStart;
+    const planEpId = episodeId || activeEpisodeIdRef.current || (work?.kind === 'series' ? work.activeEpisodeId || undefined : undefined);
 
     kinoApi
       .planPlayback({
         workId,
-        episodeId,
-        quality: qualityId || undefined,
-        audioTrackId: audioId || undefined,
-        subtitleId: pgsSubTrigger || (subId || undefined),
+        episodeId: planEpId,
+        quality: reqQuality || undefined,
+        audioTrackId: reqAudioId || undefined,
+        subtitleId: reqSubForPlan,
         startSec: resumeFrom,
         caps: detectBrowserCaps(),
       })
@@ -250,14 +304,15 @@ export function PlayerView({
         setPlanLoading(false);
         setDurationSec(res.durationSec || 0);
         sessionIdRef.current = res.sessionId || '';
-        hlsBaseOffsetRef.current = res.streamType === 'hls' ? res.startSec : 0;
-        if (!audioId && res.selectedAudioId) setAudioId(res.selectedAudioId);
+        updateHlsBaseOffset(res.streamType === 'hls' ? res.startSec : 0);
+        if (curSecRef.current === 0 && res.startSec > 0) {
+          setCurSec(res.startSec);
+        }
         if (!subId && res.selectedSubId) {
           setSubId(res.selectedSubId);
-          const foundSub = res.subtitles.find((s) => s.id === res.selectedSubId);
+          const foundSub = (res.subtitles ?? []).find((s) => s.id === res.selectedSubId);
           if (foundSub) setSubOffset(foundSub.offsetSec || 0);
         }
-        if (!qualityId) setQualityId(res.activeQuality);
       })
       .catch((e) => {
         if (cancelled) return;
@@ -269,13 +324,14 @@ export function PlayerView({
       cancelled = true;
       stopActiveSession();
     };
-  }, [workId, episodeId, qualityId, audioId, pgsSubTrigger]);
+  }, [workId, episodeId, reqQuality, reqAudioId, reqSubForPlan, planNonce]);
 
   // Attach real video stream (Direct Play / L1 Export Reuse / fMP4 HLS via hls.js or native Safari HLS)
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !plan) return;
 
+    video.onloadedmetadata = null;
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -290,8 +346,10 @@ export function PlayerView({
         video.play().catch(() => {});
       };
     } else {
-      // fMP4 HLS (CMAF)
+      // fMP4 HLS (CMAF) with fatal network/media error recovery
       if (Hls.isSupported()) {
+        let networkRetries = 0;
+        let mediaRetries = 0;
         const hls = new Hls({
           lowLatencyMode: false,
           backBufferLength: 30,
@@ -305,6 +363,23 @@ export function PlayerView({
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           video.play().catch(() => {});
         });
+        hls.on(Hls.Events.FRAG_LOADED, () => {
+          networkRetries = 0;
+        });
+        hls.on(Hls.Events.ERROR, (_ev, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 3) {
+            networkRetries += 1;
+            hls.startLoad();
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+            mediaRetries += 1;
+            hls.recoverMediaError();
+          } else {
+            hls.destroy();
+            if (hlsRef.current === hls) hlsRef.current = null;
+            setPlanError(`播放流中断（${data.details || data.type}），请返回重试或切换清晰度`);
+          }
+        });
         hlsRef.current = hls;
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
         video.src = plan.streamUrl;
@@ -313,6 +388,7 @@ export function PlayerView({
     }
 
     return () => {
+      video.onloadedmetadata = null;
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -320,14 +396,16 @@ export function PlayerView({
     };
   }, [plan]);
 
-  // Session heartbeat every 15s (server kills FFmpeg automatically at 60s timeout)
+  // Session heartbeat every 15s (stops cleanly once lease yielded or sleep timer halts session)
   useEffect(() => {
-    if (!plan?.sessionId) return;
+    if (!plan?.sessionId || sessionStopped) return;
+    const sid = plan.sessionId;
     const id = window.setInterval(() => {
-      void kinoApi.heartbeatSession(plan.sessionId).catch(() => {});
+      if (!sessionIdRef.current || sessionStoppedRef.current) return;
+      void kinoApi.heartbeatSession(sid).catch(() => {});
     }, 15_000);
     return () => window.clearInterval(id);
-  }, [plan?.sessionId]);
+  }, [plan?.sessionId, sessionStopped]);
 
   // Load seekbar WebVTT sprites
   useEffect(() => {
@@ -340,13 +418,14 @@ export function PlayerView({
     return () => ctrl.abort();
   }, [plan?.spriteVttUrl]);
 
-  // Load primary subtitle cues & mount offline jassub (libass WASM) for ASS/SSA
+  // Load primary subtitle cues & mount offline jassub (libass WASM) for ASS/SSA with readiness tracking & CJK fallback
   useEffect(() => {
-    const active = plan?.subtitles.find((s) => s.id === subId);
+    setJassubReady(false);
+    const active = (plan?.subtitles ?? []).find((s) => s.id === subId);
     if (!plan || !active || active.format === 'PGS' || active.format === 'VOBSUB') {
       setCues([]);
       if (jassubRef.current) {
-        void jassubRef.current.destroy();
+        void jassubRef.current.destroy().catch(() => {});
         jassubRef.current = null;
       }
       return;
@@ -365,32 +444,52 @@ export function PlayerView({
     let mounted = true;
     const mountASS = async () => {
       if (jassubRef.current) {
-        await jassubRef.current.destroy();
+        await jassubRef.current.destroy().catch(() => {});
         jassubRef.current = null;
       }
       if (iosNativeFallback || (active.format !== 'ASS' && active.format !== 'SSA') || !videoRef.current || !active.downloadUrl) {
         return;
       }
+      let instance: JASSUB | null = null;
       try {
         const fontRes = await kinoApi.listFonts(workId);
         if (!mounted || !videoRef.current) return;
         const availableFonts: Record<string, string> = {};
         const fontUrls: string[] = [];
         for (const f of fontRes.fonts ?? []) {
-          availableFonts[f.familyName.toLowerCase()] = f.downloadUrl;
+          const familyKey = f.familyName.trim().toLowerCase();
+          availableFonts[familyKey] = f.downloadUrl;
           fontUrls.push(f.downloadUrl);
         }
-        const instance = new JASSUB({
+        if (!availableFonts['noto sans cjk sc']) {
+          availableFonts['noto sans cjk sc'] = `${API_PREFIX}/api/fonts/fallback-cjk`;
+        }
+        const initialBase = plan.streamType === 'hls' ? hlsBaseOffsetRef.current : 0;
+        instance = new JASSUB({
           video: videoRef.current,
           subUrl: active.downloadUrl,
-          timeOffset: -(active.offsetSec || 0),
+          timeOffset: initialBase - (active.offsetSec || 0),
           fonts: fontUrls,
           availableFonts,
+          defaultFont: 'noto sans cjk sc',
           queryFonts: false,
         });
         jassubRef.current = instance;
+        await instance.ready;
+        if (!mounted) {
+          void instance.destroy().catch(() => {});
+          if (jassubRef.current === instance) jassubRef.current = null;
+          return;
+        }
+        instance.timeOffset = (plan.streamType === 'hls' ? hlsBaseOffsetRef.current : 0) - subOffsetRef.current;
+        setJassubReady(true);
       } catch {
-        // Gracefully fall back to parsed cue text overlay if WASM worker is unavailable
+        // Gracefully fall back to parsed DOM cue overlay if WASM worker fails to initialize
+        if (instance) {
+          void instance.destroy().catch(() => {});
+          if (jassubRef.current === instance) jassubRef.current = null;
+        }
+        if (mounted) setJassubReady(false);
       }
     };
     void mountASS();
@@ -398,19 +497,21 @@ export function PlayerView({
     return () => {
       mounted = false;
       ctrl.abort();
+      setJassubReady(false);
       if (jassubRef.current) {
-        void jassubRef.current.destroy();
+        void jassubRef.current.destroy().catch(() => {});
         jassubRef.current = null;
       }
     };
-  }, [plan?.mediaId, subId, iosNativeFallback, workId]);
+  }, [plan?.mediaId, plan?.streamType, subId, iosNativeFallback, workId]);
 
-  // Sync live timeOffset to jassub when user aligns or nudges subtitle offset
+  // Sync live timeOffset to jassub across HLS base offset changes, seeks, and user subtitle nudges
   useEffect(() => {
     if (jassubRef.current) {
-      jassubRef.current.timeOffset = -subOffset;
+      const base = plan?.streamType === 'hls' ? hlsBaseOffset : 0;
+      jassubRef.current.timeOffset = base - subOffset;
     }
-  }, [subOffset]);
+  }, [hlsBaseOffset, subOffset, plan?.streamType, jassubReady]);
 
   // Load optional secondary subtitle cues (bilingual dual-SRT/VTT overlay)
   useEffect(() => {
@@ -457,11 +558,12 @@ export function PlayerView({
   }, [iosNativeFallback]);
 
   useEffect(() => {
-    if (!nightComp && gainPct === 100) {
-      if (gainNodeRef.current) gainNodeRef.current.gain.value = 1;
+    if (!nightComp && gainPct === 100 && !audioSourceRef.current) {
       return;
     }
-    ensureAudioGraph();
+    if (nightComp || gainPct !== 100) {
+      ensureAudioGraph();
+    }
     const src = audioSourceRef.current;
     const comp = compNodeRef.current;
     const gain = gainNodeRef.current;
@@ -490,46 +592,96 @@ export function PlayerView({
     }
   }, [speedIdx, temp2x]);
 
-  // Persist progress periodically & on unmount
-  const flushProgress = useCallback(async () => {
-    if (!workId || curSecRef.current <= 0) return;
-    const delta = Math.floor(playedDeltaRef.current);
-    const activeAud = plan?.audioTracks.find((a) => a.id === audioId);
-    const activeSub = plan?.subtitles.find((s) => s.id === subId);
-    try {
-      const res = await kinoApi.savePlaybackProgress({
-        workId,
-        episodeId,
-        positionMs: Math.round(curSecRef.current * 1000),
-        durationMs: Math.round(durationRef.current * 1000),
-        playedDeltaSec: delta,
-        audioTrackId: audioId || undefined,
-        primarySubId: subId || undefined,
-        secondarySubId: secondarySubId || '',
-        audioLang: activeAud?.lang,
-        subLang: activeSub?.lang,
-      });
-      if (res.completed) {
-        playedDeltaRef.current = 0;
-        if (res.autoLogged) notify('已自动标记本片/本集已看并写入观影日志');
+  // Persist progress periodically & on unmount (skipping post-completion >=85% flushes and concurrent races)
+  const flushProgress = useCallback(
+    async (opts?: { keepalive?: boolean }) => {
+      if (!workId || curSecRef.current <= 0) return;
+      if (
+        completedThisSessionRef.current &&
+        durationRef.current > 0 &&
+        curSecRef.current >= durationRef.current * 0.85
+      ) {
+        return;
       }
-    } catch {
-      // Ignore transient network errors during progress flush
-    }
-  }, [workId, episodeId, plan, audioId, subId, secondarySubId, notify]);
+      if (!opts?.keepalive && flushInFlightRef.current) {
+        return;
+      }
+      const delta = Math.floor(playedDeltaRef.current);
+      const activeAud = (plan?.audioTracks ?? []).find((a) => a.id === activeAudioId);
+      const activeSub = (plan?.subtitles ?? []).find((s) => s.id === subId);
+      if (!opts?.keepalive) flushInFlightRef.current = true;
+      try {
+        const res = await kinoApi.savePlaybackProgress(
+          {
+            workId,
+            episodeId: activeEpisodeIdRef.current,
+            positionMs: Math.round(curSecRef.current * 1000),
+            durationMs: Math.round(durationRef.current * 1000),
+            playedDeltaSec: delta,
+            audioTrackId: activeAudioId || undefined,
+            primarySubId: subId || undefined,
+            secondarySubId: secondarySubDirtyRef.current ? secondarySubId : undefined,
+            audioLang: activeAud?.lang,
+            subLang: activeSub?.lang,
+          },
+          opts,
+        );
+        if (res?.completed) {
+          completedThisSessionRef.current = true;
+          playedDeltaRef.current = 0;
+          if (res.autoLogged) notify('已自动标记本片/本集已看并写入观影日志');
+        }
+      } catch {
+        // Ignore transient network errors during progress flush
+      } finally {
+        if (!opts?.keepalive) flushInFlightRef.current = false;
+      }
+    },
+    [workId, plan, activeAudioId, subId, secondarySubId, notify],
+  );
+
+  const flushProgressRef = useRef(flushProgress);
+  flushProgressRef.current = flushProgress;
 
   useEffect(() => {
+    if (!playing) return;
     const id = window.setInterval(() => {
-      if (playing) {
-        playedDeltaRef.current += 10;
-        void flushProgress();
-      }
+      playedDeltaRef.current += 10;
+      void flushProgressRef.current();
     }, 10_000);
+    return () => window.clearInterval(id);
+  }, [playing]);
+
+  useEffect(() => {
     return () => {
-      window.clearInterval(id);
-      void flushProgress();
+      void flushProgressRef.current();
     };
-  }, [playing, flushProgress]);
+  }, []);
+
+  // Flush final progress and release server FFmpeg session cleanly on tab close / refresh
+  useEffect(() => {
+    let sent = false;
+    const onUnload = () => {
+      if (sent) return;
+      sent = true;
+      if (sessionIdRef.current) {
+        void kinoApi.closeSession(sessionIdRef.current);
+        sessionIdRef.current = '';
+      }
+      void flushProgressRef.current({ keepalive: true });
+    };
+    const onPageShow = () => {
+      sent = false;
+    };
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, []);
 
   // Sleep Timer (15/30/60 min; ep_end handled on ended event & suppresses auto-next)
   useEffect(() => {
@@ -538,7 +690,7 @@ export function PlayerView({
       const ms = Number(sleepMode) * 60_000;
       sleepTimerRef.current = window.setTimeout(() => {
         videoRef.current?.pause();
-        stopActiveSession();
+        haltSessionForPause();
         setSleepMode('off');
         notify('睡眠定时已到，已暂停放映并释放 nas GPU 会话');
       }, ms);
@@ -546,13 +698,16 @@ export function PlayerView({
     return () => {
       if (sleepTimerRef.current) window.clearTimeout(sleepTimerRef.current);
     };
-  }, [sleepMode, stopActiveSession, notify]);
+  }, [sleepMode, haltSessionForPause, notify]);
 
   // Seek helper (handles both direct HTML5 seek and HLS server keyframe restart)
   const jumpTo = useCallback(
     async (target: number) => {
       const clamped = Math.max(0, Math.min(durationRef.current || target, target));
       if (Math.abs(clamped - curSecRef.current) > 3) setPrevSec(curSecRef.current);
+      if (durationRef.current > 0 && clamped < durationRef.current * 0.85) {
+        completedThisSessionRef.current = false;
+      }
       setCurSec(clamped);
 
       const video = videoRef.current;
@@ -572,10 +727,10 @@ export function PlayerView({
       }
       if (inBuffered && rel >= 0) {
         video.currentTime = rel;
-      } else if (plan.sessionId) {
+      } else if (plan.sessionId && !sessionStoppedRef.current) {
         try {
           await kinoApi.seekSession(plan.sessionId, clamped);
-          hlsBaseOffsetRef.current = clamped;
+          updateHlsBaseOffset(clamped);
           if (hlsRef.current) {
             hlsRef.current.loadSource(`${plan.streamUrl}?r=${Date.now()}`);
           } else {
@@ -585,16 +740,39 @@ export function PlayerView({
         } catch {
           notify('拖动重定位失败');
         }
+      } else if (sessionStoppedRef.current) {
+        sessionStoppedRef.current = false;
+        setSessionStopped(false);
+        setPlanNonce((n) => n + 1);
       }
     },
-    [plan, notify],
+    [plan, notify, updateHlsBaseOffset],
   );
+
+  // React to startSec prop updates (e.g. jumping to another highlight inside the same playing work/episode)
+  const lastStartSecPropRef = useRef<number | undefined>(startSec);
+  useEffect(() => {
+    if (startSec != null && startSec !== lastStartSecPropRef.current) {
+      lastStartSecPropRef.current = startSec;
+      if (plan) {
+        void jumpTo(startSec);
+      } else {
+        setCurSec(startSec);
+      }
+    }
+  }, [startSec, plan, jumpTo]);
 
   const togglePlay = useCallback(() => {
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
       leaseRef.current?.claim(work?.title ?? 'Kino');
+      if (sessionStoppedRef.current) {
+        sessionStoppedRef.current = false;
+        setSessionStopped(false);
+        setPlanNonce((n) => n + 1);
+        return;
+      }
       v.play().catch(() => {});
     } else {
       v.pause();
@@ -632,9 +810,16 @@ export function PlayerView({
   // Player Keyboard Shortcuts
   useEffect(() => {
     let holdRightTimer: number | null = null;
+    let rightKeyArmed = false;
+    const isTypingTarget = () => {
+      const el = document.activeElement as HTMLElement | null;
+      const tag = el?.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el?.isContentEditable);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (document.activeElement as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isTypingTarget()) return;
+      if (locked || commandOpen || stitchOpen || bingePauseOpen) return;
       if (captureOpen) {
         if (e.key === ',') setCaptureIdx((f) => Math.max(0, f - 1));
         else if (e.key === '.') setCaptureIdx((f) => Math.min(4, f + 1));
@@ -654,15 +839,26 @@ export function PlayerView({
       } else if (e.key === 'ArrowLeft') {
         void jumpTo(curSecRef.current - 10);
       } else if (e.key === 'ArrowRight' && !e.repeat) {
+        rightKeyArmed = true;
         holdRightTimer = window.setTimeout(() => setTemp2x(true), 280);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowRight') {
-        if (holdRightTimer) window.clearTimeout(holdRightTimer);
-        if (temp2x) setTemp2x(false);
-        else void jumpTo(curSecRef.current + 10);
+      if (e.key !== 'ArrowRight') return;
+      if (holdRightTimer) {
+        window.clearTimeout(holdRightTimer);
+        holdRightTimer = null;
       }
+      const wasArmed = rightKeyArmed;
+      rightKeyArmed = false;
+      if (temp2x) {
+        setTemp2x(false);
+        return;
+      }
+      if (!wasArmed || isTypingTarget() || locked || captureOpen || commandOpen || stitchOpen || bingePauseOpen) {
+        return;
+      }
+      void jumpTo(curSecRef.current + 10);
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -671,18 +867,19 @@ export function PlayerView({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [captureOpen, temp2x, togglePlay, stepFrame, openCaptureDialog, jumpTo]);
+  }, [locked, captureOpen, commandOpen, stitchOpen, bingePauseOpen, temp2x, togglePlay, stepFrame, openCaptureDialog, jumpTo]);
 
   // Active chapter & OP/ED skip detection (zero-config)
   const activeChapter = useMemo(() => {
-    if (!plan?.chapters.length) return null;
-    return plan.chapters.find((c) => curSec >= c.startSec && curSec < c.endSec) ?? null;
+    const chaps = plan?.chapters ?? [];
+    if (!chaps.length) return null;
+    return chaps.find((c) => curSec >= c.startSec && curSec < c.endSec) ?? null;
   }, [plan?.chapters, curSec]);
 
   const showQuickSkip85 = !activeChapter && work?.kind === 'series' && curSec >= 5 && curSec <= 240;
 
-  // Active text subtitle line (rendered for SRT/VTT or fallback when jassub isn't handling ASS)
-  const useJassubCanvas = !iosNativeFallback && (activeSubObj?.format === 'ASS' || activeSubObj?.format === 'SSA');
+  // Active text subtitle line (rendered for SRT/VTT or fallback automatically if jassub isn't ready)
+  const useJassubCanvas = jassubReady && !iosNativeFallback && (activeSubObj?.format === 'ASS' || activeSubObj?.format === 'SSA');
   const activeLine = useMemo(() => {
     const eff = curSec - subOffset;
     return cues.find((c) => eff >= c.sec && eff <= c.endSec) ?? null;
@@ -719,8 +916,15 @@ export function PlayerView({
   }, [cues, subQuery]);
 
   const workHighlights = useMemo(
-    () => highlights.filter((h) => h.workId === workId),
-    [highlights, workId],
+    () =>
+      highlights.filter((h) => {
+        if (h.workId !== workId) return false;
+        if (work?.kind === 'series' && activeEpisodeId) {
+          return h.episodeId === activeEpisodeId;
+        }
+        return true;
+      }),
+    [highlights, workId, work?.kind, activeEpisodeId],
   );
 
   // Persist subtitle offset via API (what-you-see-is-aligned & fine nudge)
@@ -757,7 +961,7 @@ export function PlayerView({
       if (bingeCount >= 3) {
         sessionStorage.setItem('kino_binge_count', '0');
         videoRef.current?.pause();
-        stopActiveSession();
+        haltSessionForPause();
         setAutoNextCountdown(null);
         setBingePauseOpen(true);
         return;
@@ -768,7 +972,7 @@ export function PlayerView({
     }
     const t = window.setTimeout(() => setAutoNextCountdown((n) => (n != null ? n - 1 : null)), 1000);
     return () => window.clearTimeout(t);
-  }, [autoNextCountdown, nextEp, workId, navigate, stopActiveSession]);
+  }, [autoNextCountdown, nextEp, workId, navigate, haltSessionForPause]);
 
   const endsAt = (() => {
     const rate = SPEEDS[speedIdx];
@@ -825,12 +1029,33 @@ export function PlayerView({
     }
   };
 
+  const toggleFullscreen = useCallback(async () => {
+    const el = containerRef.current;
+    const isDesktop = typeof window !== 'undefined' && window.innerWidth > 960;
+    if (isDesktop && el && typeof el.requestFullscreen === 'function' && document.fullscreenEnabled !== false) {
+      try {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen();
+        } else {
+          await el.requestFullscreen();
+        }
+        return;
+      } catch {
+        // Fall through to CSS fullscreen fallback
+      }
+    }
+    setMobileLandFs((f) => !f);
+  }, []);
+
   const toggleNativeIosFullscreen = () => {
+    const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+    if (!v || typeof v.webkitEnterFullscreen !== 'function') {
+      return;
+    }
     const next = !iosNativeFallback;
     setIosNativeFallback(next);
     if (next) {
-      const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
-      v?.webkitEnterFullscreen?.();
+      v.webkitEnterFullscreen();
       notify('已切入系统原生全屏兼容态（单轨 WebVTT 字幕 + 系统音频）');
     } else {
       notify('已切回网页容器全屏（支持 libass ASS 特效与 Web Audio 增益）');
@@ -844,7 +1069,7 @@ export function PlayerView({
     try {
       await kinoApi.createHighlight({
         workId,
-        episodeId,
+        episodeId: activeEpisodeId,
         episodeLabel: currentEp ? `S${currentEp.seasonNumber}E${String(currentEp.episodeNumber).padStart(2, '0')}` : undefined,
         timestampMs: chosenTsMs,
         quoteZh: nearestLine?.zh ?? '',
@@ -1041,7 +1266,10 @@ export function PlayerView({
   const totalSec = Math.max(1, durationSec || (work?.runtimeMin ?? 0) * 60 || 1);
 
   return (
-    <div className={`player-root ${locked ? 'is-locked' : ''} ${mobileLandFs ? 'is-mobile-landscape' : ''} ${nightOpen || tracksOpen ? 'has-popover-open' : ''}`}>
+    <div
+      ref={containerRef}
+      className={`player-root ${locked ? 'is-locked' : ''} ${mobileLandFs ? 'is-mobile-landscape' : ''} ${nightOpen || tracksOpen ? 'has-popover-open' : ''}`}
+    >
       <div className="player-stage-col">
         <div className="player-viewport" onPointerDown={onVideoPointerDown} onPointerUp={onVideoPointerUp} onPointerLeave={clearHold}>
           <video
@@ -1055,7 +1283,12 @@ export function PlayerView({
               setPlaying(true);
               leaseRef.current?.claim(work?.title ?? 'Kino');
             }}
-            onPause={() => setPlaying(false)}
+            onPause={(e) => {
+              setPlaying(false);
+              if (!e.currentTarget.ended) {
+                void flushProgressRef.current();
+              }
+            }}
             onTimeUpdate={(e) => {
               if (scrubbing) return;
               const v = e.currentTarget;
@@ -1076,14 +1309,24 @@ export function PlayerView({
               setPlaying(false);
               void flushProgress();
               if (sleepMode === 'ep_end') {
-                stopActiveSession();
+                haltSessionForPause();
                 setSleepMode('off');
                 notify('本集已播完，按睡眠定时自动停播并释放 nas GPU');
               }
             }}
           >
             {iosNativeFallback && activeSubObj?.downloadUrl && (
-              <track kind="subtitles" default label={activeSubObj.label} src={`${activeSubObj.downloadUrl}?format=vtt`} />
+              <track
+                key={`${activeSubObj.id}-${plan?.streamType === 'hls' ? hlsBaseOffset.toFixed(2) : 'direct'}-${subOffset.toFixed(2)}`}
+                kind="subtitles"
+                default
+                label={activeSubObj.label}
+                src={
+                  plan?.streamType === 'hls'
+                    ? `${activeSubObj.downloadUrl}?format=vtt&offsetSec=${hlsBaseOffset.toFixed(2)}&v=${subOffset.toFixed(2)}`
+                    : `${activeSubObj.downloadUrl}?format=vtt&v=${subOffset.toFixed(2)}`
+                }
+              />
             )}
           </video>
 
@@ -1145,7 +1388,13 @@ export function PlayerView({
               <button type="button" className="player-ctrl-btn player-desktop-only motion-press" onClick={() => void togglePiP()} title="画中画 PiP" aria-label="画中画">
                 <PictureInPicture2 size={14} />
               </button>
-              <button type="button" className="player-ctrl-btn motion-press" onClick={() => setMobileLandFs((f) => !f)} title="切换网页容器全屏" aria-label="切换网页容器全屏">
+              <button
+                type="button"
+                className={`player-ctrl-btn motion-press ${isDesktopFs || mobileLandFs ? 'is-active' : ''}`}
+                onClick={() => void toggleFullscreen()}
+                title="切换全屏"
+                aria-label="切换全屏"
+              >
                 <Maximize2 size={14} />
               </button>
             </div>
@@ -1197,12 +1446,14 @@ export function PlayerView({
             </button>
           )}
 
-          {/* Live Bilingual SRT/VTT Subtitle Overlay (hidden when libass jassub renders ASS directly) */}
-          {!useJassubCanvas && !iosNativeFallback && (activeLine || activeSecondaryLine) && (
+          {/* Live Subtitle Overlay: primary DOM cues when JASSUB isn't active + secondary bilingual line always allowed */}
+          {!iosNativeFallback && ((!useJassubCanvas && activeLine) || activeSecondaryLine) && (
             <div className="player-subtitle-layer">
-              {activeLine?.zh && <div className="player-sub-zh">{activeLine.zh}</div>}
-              {activeLine?.en && <div className="player-sub-en">{activeLine.en}</div>}
-              {activeSecondaryLine && <div className="player-sub-en">{activeSecondaryLine.zh || activeSecondaryLine.en}</div>}
+              {!useJassubCanvas && activeLine?.zh && <div className="player-sub-zh">{activeLine.zh}</div>}
+              {!useJassubCanvas && activeLine?.en && <div className="player-sub-en">{activeLine.en}</div>}
+              {activeSecondaryLine && (
+                <div className="player-sub-en">{activeSecondaryLine.zh || activeSecondaryLine.en || activeSecondaryLine.text}</div>
+              )}
             </div>
           )}
 
@@ -1279,7 +1530,10 @@ export function PlayerView({
               onPointerUp={(e) => {
                 if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
                 if (scrubbing) {
-                  const target = curSec;
+                  const r = e.currentTarget.getBoundingClientRect();
+                  const pct = r.width > 0 ? Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) : 0;
+                  const target = pct * totalSec;
+                  setCurSec(target);
                   if (scrubStartRef.current != null && Math.abs(target - scrubStartRef.current) > 3) {
                     setPrevSec(scrubStartRef.current);
                   }
@@ -1380,9 +1634,11 @@ export function PlayerView({
                 </button>
               ))}
             </div>
-            <button type="button" style={{ fontSize: 11.5, color: 'var(--k-gold)' }} onClick={toggleNativeIosFullscreen}>
-              {iosNativeFallback ? '切回容器全屏' : '原生兼容态'}
-            </button>
+            {supportsWebkitFs && (
+              <button type="button" style={{ fontSize: 11.5, color: 'var(--k-gold)' }} onClick={toggleNativeIosFullscreen}>
+                {iosNativeFallback ? '切回容器全屏' : '原生兼容态'}
+              </button>
+            )}
           </div>
           {mobileTab === 'lines' && renderLinesContent()}
           {mobileTab === 'hl' && renderHighlightsList()}
@@ -1422,9 +1678,10 @@ export function PlayerView({
                   key={q.id}
                   type="button"
                   className="k-menu-item"
-                  style={qualityId === q.id ? { background: 'var(--k-accent-soft)', color: '#fff' } : undefined}
+                  style={activeQuality === q.id ? { background: 'var(--k-accent-soft)', color: '#fff' } : undefined}
                   onClick={() => {
-                    setQualityId(q.id);
+                    if (q.id === activeQuality) return;
+                    setReqQuality(q.id);
                     notify(`正在切换清晰度：${q.label}`);
                   }}
                 >
@@ -1457,12 +1714,22 @@ export function PlayerView({
             </div>
           </div>
 
-          {(plan?.audioTracks.length ?? 0) > 0 && (
+          {(plan?.audioTracks ?? []).length > 0 && (
             <div>
               <div style={{ fontSize: 11.5, color: 'var(--k-text-3)', marginBottom: 6 }}>音轨（自动继承至后续集）</div>
               <div className="k-menu-list">
-                {plan!.audioTracks.map((t) => (
-                  <button key={t.id} type="button" className="k-menu-item" style={audioId === t.id ? { background: 'rgba(255,255,255,0.09)' } : undefined} onClick={() => { setAudioId(t.id); notify(`音轨切换：${t.label}`); }}>
+                {(plan?.audioTracks ?? []).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className="k-menu-item"
+                    style={activeAudioId === t.id ? { background: 'rgba(255,255,255,0.09)' } : undefined}
+                    onClick={() => {
+                      if (t.id === activeAudioId) return;
+                      setReqAudioId(t.id);
+                      notify(`音轨切换：${t.label}`);
+                    }}
+                  >
                     <span className="k-truncate">{t.label}</span>
                     <span className="k-mono" style={{ fontSize: 11, color: 'var(--k-text-3)' }}>{t.channels}</span>
                   </button>
@@ -1471,28 +1738,63 @@ export function PlayerView({
             </div>
           )}
 
-          {(plan?.subtitles.length ?? 0) > 0 && (
+          {(plan?.subtitles ?? []).length > 0 && (
             <div>
               <div style={{ fontSize: 11.5, color: 'var(--k-text-3)', marginBottom: 6 }}>主字幕（ASS 走离线 libass / PGS 自动切 L3 烧录）</div>
               <div className="k-menu-list">
-                <button type="button" className="k-menu-item" style={subId === 'off' ? { background: 'rgba(255,255,255,0.09)' } : undefined} onClick={() => setSubId('off')}>
+                <button
+                  type="button"
+                  className="k-menu-item"
+                  style={subId === 'off' ? { background: 'rgba(255,255,255,0.09)' } : undefined}
+                  onClick={() => {
+                    const wasGraphic = activeSubObj?.format === 'PGS' || activeSubObj?.format === 'VOBSUB';
+                    setSubId('off');
+                    if (wasGraphic || (reqSubForPlan && reqSubForPlan !== 'off')) {
+                      setReqSubForPlan('off');
+                    }
+                  }}
+                >
                   <span>关闭字幕</span>
                 </button>
-                {plan!.subtitles.map((s) => (
-                  <button key={s.id} type="button" className="k-menu-item" style={subId === s.id ? { background: 'rgba(255,255,255,0.09)' } : undefined} onClick={() => { setSubId(s.id); notify(s.format === 'PGS' || s.format === 'VOBSUB' ? '已选图形字幕：自动切入 L3 RTX 3070 实时烧录' : `已切换主字幕：${s.label}`); }}>
+                {(plan?.subtitles ?? []).map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className="k-menu-item"
+                    style={subId === s.id ? { background: 'rgba(255,255,255,0.09)' } : undefined}
+                    onClick={() => {
+                      const wasGraphic = activeSubObj?.format === 'PGS' || activeSubObj?.format === 'VOBSUB';
+                      const isGraphic = s.format === 'PGS' || s.format === 'VOBSUB';
+                      setSubId(s.id);
+                      if (isGraphic) {
+                        setReqSubForPlan(s.id);
+                      } else if (wasGraphic || (reqSubForPlan && reqSubForPlan !== s.id)) {
+                        setReqSubForPlan(s.id);
+                      }
+                      notify(isGraphic ? '已选图形字幕：自动切入 L3 RTX 3070 实时烧录' : `已切换主字幕：${s.label}`);
+                    }}
+                  >
                     <span className="k-truncate">{s.label}</span>
                     <span className="k-mono" style={{ fontSize: 11, color: s.format === 'PGS' || s.format === 'VOBSUB' ? 'var(--k-accent)' : 'var(--k-text-3)' }}>{s.format}</span>
                   </button>
                 ))}
               </div>
 
-              {plan!.subtitles.filter((s) => s.format === 'SRT' || s.format === 'VTT').length >= 2 && (
+              {(plan?.subtitles ?? []).filter((s) => s.format !== 'PGS' && s.format !== 'VOBSUB' && s.id !== subId).length >= 1 && (
                 <div style={{ marginTop: 8 }}>
                   <div style={{ fontSize: 11.5, color: 'var(--k-text-3)', marginBottom: 4 }}>双语副字幕（独立偏移叠层）</div>
-                  <select className="k-input" style={{ height: 32, fontSize: 12 }} value={secondarySubId} onChange={(e) => setSecondarySubId(e.target.value)}>
+                  <select
+                    className="k-input"
+                    style={{ height: 32, fontSize: 12 }}
+                    value={secondarySubId}
+                    onChange={(e) => {
+                      secondarySubDirtyRef.current = true;
+                      setSecondarySubId(e.target.value);
+                    }}
+                  >
                     <option value="">不开启副字幕</option>
-                    {plan!.subtitles
-                      .filter((s) => (s.format === 'SRT' || s.format === 'VTT') && s.id !== subId)
+                    {(plan?.subtitles ?? [])
+                      .filter((s) => s.format !== 'PGS' && s.format !== 'VOBSUB' && s.id !== subId)
                       .map((s) => (
                         <option key={s.id} value={s.id}>{s.label}</option>
                       ))}

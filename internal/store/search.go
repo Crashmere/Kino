@@ -7,10 +7,27 @@ import (
 	"strings"
 )
 
+func escapeLike(q string) string {
+	q = strings.ReplaceAll(q, `\`, `\\`)
+	q = strings.ReplaceAll(q, `%`, `\%`)
+	q = strings.ReplaceAll(q, `_`, `\_`)
+	return q
+}
+
 func escapeFTSQuery(q string) string {
-	// Quote user query safely for FTS5 trigram phrase matching.
-	clean := strings.ReplaceAll(strings.TrimSpace(q), `"`, `""`)
-	return `"` + clean + `"`
+	tokens := strings.Fields(strings.TrimSpace(q))
+	if len(tokens) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if len([]rune(tok)) < 3 {
+			return ""
+		}
+		clean := strings.ReplaceAll(tok, `"`, `""`)
+		parts = append(parts, `"`+clean+`"`)
+	}
+	return strings.Join(parts, " ")
 }
 
 func (s *Store) searchWorkIDs(ctx context.Context, q string, limit int) ([]string, error) {
@@ -21,14 +38,13 @@ func (s *Store) searchWorkIDs(ctx context.Context, q string, limit int) ([]strin
 	if limit <= 0 {
 		limit = 20
 	}
-	runes := []rune(q)
 	var ids []string
-	if len(runes) >= 3 {
+	if ftsQ := escapeFTSQuery(q); ftsQ != "" {
 		rows, err := s.db.QueryContext(ctx, `
 			SELECT wf.work_id FROM works_fts wf
 			JOIN works w ON w.id = wf.work_id
 			WHERE works_fts MATCH ? AND w.deleted_at IS NULL
-			LIMIT ?`, escapeFTSQuery(q), limit)
+			LIMIT ?`, ftsQ, limit)
 		if err == nil {
 			for rows.Next() {
 				var id string
@@ -40,14 +56,34 @@ func (s *Store) searchWorkIDs(ctx context.Context, q string, limit int) ([]strin
 		}
 	}
 	if len(ids) == 0 {
-		like := "%" + strings.ToLower(q) + "%"
+		tokens := strings.Fields(q)
+		where := []string{"w.deleted_at IS NULL"}
+		args := []any{}
+		for _, tok := range tokens {
+			like := "%" + escapeLike(strings.ToLower(tok)) + "%"
+			where = append(where, `(
+				LOWER(w.title) LIKE ? ESCAPE '\' OR LOWER(w.original_title) LIKE ? ESCAPE '\' OR LOWER(w.sort_title) LIKE ? ESCAPE '\'
+				OR LOWER(w.aliases_json) LIKE ? ESCAPE '\' OR LOWER(w.tags_json) LIKE ? ESCAPE '\' OR LOWER(w.synopsis) LIKE ? ESCAPE '\'
+				OR LOWER(w.short_review) LIKE ? ESCAPE '\'
+				OR EXISTS (
+					SELECT 1 FROM work_credits wc JOIN persons p ON p.id = wc.person_id
+					WHERE wc.work_id = w.id AND (
+						LOWER(p.name) LIKE ? ESCAPE '\' OR LOWER(p.original_name) LIKE ? ESCAPE '\' OR LOWER(p.aliases_json) LIKE ? ESCAPE '\'
+					)
+				)
+				OR EXISTS (
+					SELECT 1 FROM episodes e WHERE e.work_id = w.id AND e.deleted_at IS NULL AND LOWER(e.title) LIKE ? ESCAPE '\'
+				)
+			)`)
+			for i := 0; i < 11; i++ {
+				args = append(args, like)
+			}
+		}
+		args = append(args, limit)
 		rows, err := s.db.QueryContext(ctx, `
-			SELECT id FROM works
-			WHERE deleted_at IS NULL AND (
-				LOWER(title) LIKE ? OR LOWER(original_title) LIKE ? OR LOWER(sort_title) LIKE ?
-				OR LOWER(aliases_json) LIKE ? OR LOWER(tags_json) LIKE ? OR LOWER(synopsis) LIKE ?
-			)
-			ORDER BY updated_at DESC LIMIT ?`, like, like, like, like, like, like, limit)
+			SELECT w.id FROM works w
+			WHERE `+strings.Join(where, " AND ")+`
+			ORDER BY w.updated_at DESC LIMIT ?`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -78,7 +114,6 @@ func (s *Store) GlobalSearch(ctx context.Context, q string) (*SearchResultDTO, e
 		return res, nil
 	}
 
-	// Works
 	workIDs, _ := s.searchWorkIDs(ctx, q, 10)
 	for _, id := range workIDs {
 		if w, err := s.loadWork(ctx, id, false); err == nil && w != nil {
@@ -86,11 +121,10 @@ func (s *Store) GlobalSearch(ctx context.Context, q string) (*SearchResultDTO, e
 		}
 	}
 
-	// Persons
-	like := "%" + strings.ToLower(q) + "%"
+	like := "%" + escapeLike(strings.ToLower(q)) + "%"
 	if rows, err := s.db.QueryContext(ctx, `
 		SELECT id FROM persons
-		WHERE LOWER(name) LIKE ? OR LOWER(original_name) LIKE ? OR LOWER(aliases_json) LIKE ?
+		WHERE LOWER(name) LIKE ? ESCAPE '\' OR LOWER(original_name) LIKE ? ESCAPE '\' OR LOWER(aliases_json) LIKE ? ESCAPE '\'
 		LIMIT 6`, like, like, like); err == nil {
 		var pids []string
 		for rows.Next() {
@@ -107,7 +141,6 @@ func (s *Store) GlobalSearch(ctx context.Context, q string) (*SearchResultDTO, e
 		}
 	}
 
-	// Highlights (FTS5 trigram + <3 rune LIKE fallback)
 	hlList, _ := s.ListHighlights(ctx, q, "", false, "")
 	if len(hlList) > 8 {
 		hlList = hlList[:8]

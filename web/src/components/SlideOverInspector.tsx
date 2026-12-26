@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { MotionPresence, useBodyScrollLock } from '../core/motion';
 import { pushEscapeHandler } from '../core/keyboard';
@@ -15,11 +15,13 @@ interface SlideOverInspectorProps {
  */
 export function SlideOverInspector({ open, onClose, children }: SlideOverInspectorProps) {
   useBodyScrollLock(open);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
-    return pushEscapeHandler(onClose);
-  }, [open, onClose]);
+    return pushEscapeHandler(() => onCloseRef.current());
+  }, [open]);
 
   if (typeof document === 'undefined') return null;
 

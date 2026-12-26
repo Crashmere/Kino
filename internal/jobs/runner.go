@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -23,19 +24,21 @@ type Runner struct {
 	store  *store.Store
 	ingest *ingest.Service
 	gpu    *media.GPUManager
+	hls    *media.HLSManager
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
-func NewRunner(cfg config.Config, st *store.Store, ing *ingest.Service, gpu *media.GPUManager) *Runner {
+func NewRunner(cfg config.Config, st *store.Store, ing *ingest.Service, gpu *media.GPUManager, hls *media.HLSManager) *Runner {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Runner{
 		cfg:    cfg,
 		store:  st,
 		ingest: ing,
 		gpu:    gpu,
+		hls:    hls,
 		ctx:    ctx,
 		cancel: cancel,
 	}
@@ -52,7 +55,7 @@ func (r *Runner) Start() {
 	r.wg.Add(1)
 	go r.workerLoop([]string{"preprocess", "export_mp4"})
 
-	// Periodic maintenance reaper (expired trash, stale uploads, expired exports)
+	// Periodic maintenance reaper (expired trash, stale uploads, expired exports, stale temp/HLS dirs)
 	r.wg.Add(1)
 	go r.maintenanceLoop()
 }
@@ -62,8 +65,78 @@ func (r *Runner) Stop() {
 	r.wg.Wait()
 }
 
+func (r *Runner) finishCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.ctx), 10*time.Second)
+}
+
+func (r *Runner) finishJobSafe(id, status, stageText, errMsg, resultJSON string) {
+	ctx, cancel := r.finishCtx()
+	defer cancel()
+	r.store.FinishJob(ctx, id, status, stageText, errMsg, resultJSON)
+}
+
+func (r *Runner) runMaintenanceOnce() {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[kino/jobs] maintenance panic recovered: %v\n%s", rec, debug.Stack())
+		}
+	}()
+	r.store.CleanupExpiredUploads(r.ctx)
+	_, _, _ = r.store.EmptyTrash(r.ctx, true)
+	media.CleanupExportsLRU(r.ctx, r.cfg, r.store)
+	r.cleanupTempAndOrphanHLS()
+}
+
+func (r *Runner) cleanupTempAndOrphanHLS() {
+	now := time.Now()
+	if entries, err := os.ReadDir(r.cfg.TmpDir()); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasPrefix(name, "strip_") && !strings.HasPrefix(name, "fonts_") && !strings.HasPrefix(name, "stitch_") {
+				continue
+			}
+			fi, err := e.Info()
+			if err != nil {
+				continue
+			}
+			if now.Sub(fi.ModTime()) > 30*time.Minute {
+				_ = os.RemoveAll(filepath.Join(r.cfg.TmpDir(), name))
+			}
+		}
+	}
+
+	var active map[string]struct{}
+	if r.hls != nil {
+		active = r.hls.ActiveSessionIDs()
+	}
+	if entries, err := os.ReadDir(r.cfg.HLSDir()); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			if _, ok := active[e.Name()]; ok {
+				continue
+			}
+			fi, err := e.Info()
+			if err != nil {
+				continue
+			}
+			if now.Sub(fi.ModTime()) > 2*time.Hour {
+				_ = os.RemoveAll(filepath.Join(r.cfg.HLSDir(), e.Name()))
+			}
+		}
+	}
+}
+
 func (r *Runner) maintenanceLoop() {
 	defer r.wg.Done()
+	// Run an initial sweep shortly after startup so orphans from prior crashes are reaped promptly
+	select {
+	case <-r.ctx.Done():
+		return
+	case <-time.After(30 * time.Second):
+		r.runMaintenanceOnce()
+	}
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -71,9 +144,7 @@ func (r *Runner) maintenanceLoop() {
 		case <-r.ctx.Done():
 			return
 		case <-ticker.C:
-			r.store.CleanupExpiredUploads(r.ctx)
-			_, _, _ = r.store.EmptyTrash(r.ctx, true)
-			media.CleanupExportsLRU(r.ctx, r.cfg, r.store)
+			r.runMaintenanceOnce()
 		}
 	}
 }
@@ -88,8 +159,15 @@ func (r *Runner) workerLoop(kinds []string) {
 		}
 		job, err := r.store.ClaimNextJob(r.ctx, kinds)
 		if err != nil {
+			if r.ctx.Err() != nil {
+				return
+			}
 			log.Printf("[kino/jobs] claim error: %v", err)
-			time.Sleep(2 * time.Second)
+			select {
+			case <-r.ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
 			continue
 		}
 		if job == nil {
@@ -105,20 +183,27 @@ func (r *Runner) workerLoop(kinds []string) {
 }
 
 func (r *Runner) execute(job *store.BackgroundJobDTO) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[kino/jobs] panic in job %s (%s): %v\n%s", job.ID, job.Kind, rec, debug.Stack())
+			r.finishJobSafe(job.ID, "failed", "后台任务异常中止", fmt.Sprintf("panic: %v", rec), "")
+		}
+	}()
+
 	switch job.Kind {
 	case "local_import":
 		var payload ingest.LocalImportPayload
 		if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
-			r.store.FinishJob(r.ctx, job.ID, "failed", "参数解析失败", err.Error(), "")
+			r.finishJobSafe(job.ID, "failed", "参数解析失败", err.Error(), "")
 			return
 		}
 		res, err := r.ingest.RunLocalImportJob(r.ctx, job.ID, payload)
 		if err != nil {
-			r.store.FinishJob(r.ctx, job.ID, "failed", "本地/外接盘直导失败", err.Error(), "")
+			r.finishJobSafe(job.ID, "failed", "本地/外接盘直导失败", err.Error(), "")
 			return
 		}
 		b, _ := json.Marshal(res)
-		r.store.FinishJob(r.ctx, job.ID, "succeeded", "直接导入并完成 SHA-256 校验", "", string(b))
+		r.finishJobSafe(job.ID, "succeeded", "直接导入并完成 SHA-256 校验", "", string(b))
 
 	case "preprocess":
 		var p struct {
@@ -129,46 +214,52 @@ func (r *Runner) execute(job *store.BackgroundJobDTO) {
 			p.MediaFileID = job.TargetID
 		}
 		if err := r.runPreprocess(job.ID, p.MediaFileID); err != nil {
-			r.store.FinishJob(r.ctx, job.ID, "failed", "预处理部分失败（原片仍可播）", err.Error(), "")
+			r.finishJobSafe(job.ID, "failed", "预处理部分失败（原片仍可播）", err.Error(), "")
 			return
 		}
-		r.store.FinishJob(r.ctx, job.ID, "succeeded", "探测、字幕与雪碧图预处理完成", "", "{}")
+		r.finishJobSafe(job.ID, "succeeded", "探测、字幕与雪碧图预处理完成", "", "{}")
 
 	case "export_mp4":
 		var p media.ExportParams
 		if err := json.Unmarshal([]byte(job.PayloadJSON), &p); err != nil {
-			r.store.FinishJob(r.ctx, job.ID, "failed", "导出参数解析失败", err.Error(), "")
+			r.finishJobSafe(job.ID, "failed", "导出参数解析失败", err.Error(), "")
 			return
 		}
 		if err := media.RunOfflineExport(r.ctx, r.cfg, r.store, r.gpu, job.ID, p); err != nil {
-			r.store.FinishJob(r.ctx, job.ID, "failed", "离线导出失败", err.Error(), "")
+			r.finishJobSafe(job.ID, "failed", "离线导出失败", err.Error(), "")
 			return
 		}
-		r.store.FinishJob(r.ctx, job.ID, "succeeded", "离线轻量 MP4 压制完成", "", "{}")
+		r.finishJobSafe(job.ID, "succeeded", "离线轻量 MP4 压制完成", "", "{}")
 
 	case "sha256_audit":
 		res, err := r.runSHA256Audit(job.ID)
 		if err != nil {
-			r.store.FinishJob(r.ctx, job.ID, "failed", "巡检中断", err.Error(), "")
+			r.finishJobSafe(job.ID, "failed", "巡检中断", err.Error(), "")
 			return
 		}
 		b, _ := json.Marshal(res)
 		summary := fmt.Sprintf("巡检完成：%v/%v 健康", res["healthy"], res["total"])
-		r.store.FinishJob(r.ctx, job.ID, "succeeded", summary, "", string(b))
+		r.finishJobSafe(job.ID, "succeeded", summary, "", string(b))
 	}
 }
 
-func (r *Runner) runPreprocess(jobID, mediaID string) error {
+func (r *Runner) runPreprocess(jobID, mediaID string) (retErr error) {
 	rec, err := r.store.GetMediaRecord(r.ctx, mediaID)
 	if err != nil {
 		return err
 	}
 	_, _ = r.store.DB().ExecContext(r.ctx, `UPDATE media_files SET prep_status='running', prep_error='', updated_at=? WHERE id=?`, store.NowUTC(), mediaID)
+	defer func() {
+		if retErr != nil {
+			finCtx, cancel := r.finishCtx()
+			defer cancel()
+			_, _ = r.store.DB().ExecContext(finCtx, `UPDATE media_files SET prep_status='failed', prep_error=?, updated_at=? WHERE id=?`, retErr.Error(), store.NowUTC(), mediaID)
+		}
+	}()
 
 	r.store.UpdateJobProgress(r.ctx, jobID, 10, "正在执行 ffprobe 探测媒体流与章节")
 	probe, err := media.ProbeMedia(r.ctx, rec.AbsPath)
 	if err != nil {
-		_, _ = r.store.DB().ExecContext(r.ctx, `UPDATE media_files SET prep_status='failed', prep_error=?, updated_at=? WHERE id=?`, err.Error(), store.NowUTC(), mediaID)
 		return err
 	}
 
@@ -190,7 +281,6 @@ func (r *Runner) runPreprocess(jobID, mediaID string) error {
 		tx.Rollback()
 		return err
 	}
-	// Sync runtime_min to movie or episode if previously 0
 	durMin := int(math.Round(float64(probe.DurationMs) / 60000.0))
 	if durMin > 0 {
 		if rec.EpisodeID != "" {
@@ -200,7 +290,6 @@ func (r *Runner) runPreprocess(jobID, mediaID string) error {
 		}
 	}
 
-	// Replace probed audio tracks & chapters
 	_, _ = tx.ExecContext(r.ctx, `DELETE FROM media_audio_tracks WHERE media_file_id=?`, mediaID)
 	for _, a := range probe.AudioTracks {
 		defInt := 0
@@ -223,6 +312,8 @@ func (r *Runner) runPreprocess(jobID, mediaID string) error {
 	}
 	// Reset embedded subtitle rows for re-extraction (keep external subtitles untouched!)
 	_, _ = tx.ExecContext(r.ctx, `DELETE FROM media_subtitles WHERE media_file_id=? AND source='embedded'`, mediaID)
+	// Reset embedded font rows for this media file so retry does not create duplicate rows
+	_, _ = tx.ExecContext(r.ctx, `DELETE FROM fonts WHERE media_file_id=? AND scope='embedded'`, mediaID)
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -287,23 +378,27 @@ func (r *Runner) runPreprocess(jobID, mediaID string) error {
 
 	// Generate seekbar preview sprites (wait politely if live transcode is active)
 	r.store.UpdateJobProgress(r.ctx, jobID, 70, "生成进度条悬停预览雪碧图")
-	if err := r.gpu.AcquireBackground(r.ctx); err == nil {
+	if err := r.gpu.AcquireBackground(r.ctx); err != nil {
+		nonFatalErrors = append(nonFatalErrors, "雪碧图任务被取消或中断: "+err.Error())
+	} else {
 		spriteOutDir := filepath.Join(r.cfg.SpritesDir(), mediaID)
 		vttName, sErr := media.GenerateSprites(r.ctx, rec.AbsPath, spriteOutDir, float64(probe.DurationMs)/1000.0)
 		r.gpu.ReleaseBackground()
 		if sErr != nil {
 			nonFatalErrors = append(nonFatalErrors, "雪碧图生成失败: "+sErr.Error())
 		} else {
-			_, _ = r.store.DB().ExecContext(r.ctx, `UPDATE media_files SET has_sprite=1, sprite_vtt_path=?, updated_at=? WHERE id=?`, vttName, store.NowUTC(), mediaID)
+			finCtx, cancel := r.finishCtx()
+			_, _ = r.store.DB().ExecContext(finCtx, `UPDATE media_files SET has_sprite=1, sprite_vtt_path=?, updated_at=? WHERE id=?`, vttName, store.NowUTC(), mediaID)
+			cancel()
 		}
 	}
 
 	if len(nonFatalErrors) > 0 {
-		errSummary := strings.Join(nonFatalErrors, "; ")
-		_, _ = r.store.DB().ExecContext(r.ctx, `UPDATE media_files SET prep_status='failed', prep_error=?, updated_at=? WHERE id=?`, errSummary, store.NowUTC(), mediaID)
-		return fmt.Errorf("%s", errSummary)
+		return fmt.Errorf("%s", strings.Join(nonFatalErrors, "; "))
 	}
-	_, _ = r.store.DB().ExecContext(r.ctx, `UPDATE media_files SET prep_status='ready', prep_error='', updated_at=? WHERE id=?`, store.NowUTC(), mediaID)
+	finCtx, cancel := r.finishCtx()
+	defer cancel()
+	_, _ = r.store.DB().ExecContext(finCtx, `UPDATE media_files SET prep_status='ready', prep_error='', updated_at=? WHERE id=?`, store.NowUTC(), mediaID)
 	return nil
 }
 
@@ -345,8 +440,8 @@ func (r *Runner) runSHA256Audit(jobID string) (map[string]any, error) {
 	}
 	total := len(list)
 	healthy := 0
-	var missing []map[string]string
-	var corrupted []map[string]string
+	missing := []map[string]string{}
+	corrupted := []map[string]string{}
 
 	for i, rec := range list {
 		if r.ctx.Err() != nil {

@@ -22,6 +22,9 @@ type Config struct {
 
 func NormalizePrefix(raw string) (string, error) {
 	p := strings.TrimSpace(raw)
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
 	if p == "" || p == "/" {
 		return "/", nil
 	}
@@ -35,6 +38,21 @@ func NormalizePrefix(raw string) (string, error) {
 		return "", fmt.Errorf("invalid prefix: %s", raw)
 	}
 	return p, nil
+}
+
+// IsSafeID validates single-segment entity identifiers (work_*, ep_*, mf_*, hls_*, etc.)
+// to guarantee they can never perform path traversal when joined onto a data directory.
+func IsSafeID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // Five-directory storage contract (strictly zero inbox directory).

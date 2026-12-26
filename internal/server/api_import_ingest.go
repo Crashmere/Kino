@@ -39,6 +39,7 @@ func (s *Server) registerImportRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/fonts/{id}", s.apiDeleteFont)
 
 	// Parity helpers for loopback CLI clients
+	mux.HandleFunc("GET /api/healthz", s.handleHealthz)
 	mux.HandleFunc("GET /api/diagnostics", s.ingestDiagnostics)
 	mux.HandleFunc("GET /api/lookup", s.ingestLookup)
 	mux.HandleFunc("POST /api/series/{id}/seasons/{num}/batch", s.ingestSeriesSeasonBatch)
@@ -46,6 +47,7 @@ func (s *Server) registerImportRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) registerIngestV1Routes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /ingest/v1/healthz", s.handleHealthz)
 	mux.HandleFunc("GET /ingest/v1/system/telemetry", s.apiSystemTelemetry)
 	mux.HandleFunc("GET /ingest/v1/diagnostics", s.ingestDiagnostics)
 	mux.HandleFunc("GET /ingest/v1/lookup", s.ingestLookup)

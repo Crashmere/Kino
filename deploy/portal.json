@@ -1,0 +1,89 @@
+{
+  "id": "kino",
+  "name": "Kino",
+  "description": "个人电影与剧集/番剧库及跨端播放器，支持本地/外接盘直导、分级硬解流媒体、libass 字幕与原画高光档案。",
+  "icon": "/kino/apple-touch-icon.png",
+  "url": "/kino/",
+  "repo": "https://github.com/Crashmere/Kino",
+  "root": "/opt/kino",
+  "port": 18091,
+  "user": "root",
+  "units": [
+    "kino.service"
+  ],
+  "database": "/opt/kino/data/catalog/kino.sqlite",
+  "resources": [
+    {
+      "id": "catalog",
+      "name": "核心档案目录",
+      "path": "/opt/kino/data/catalog",
+      "purpose": "SQLite WAL 数据库、海报/背景/剧照、无 BOM UTF-8 字幕、全局与作品字体库及原画高光截图（纳入 T7 整机冷备）。",
+      "kind": "data",
+      "browse": true,
+      "cleanup": false
+    },
+    {
+      "id": "media",
+      "name": "视频原件库",
+      "path": "/opt/kino/data/media",
+      "purpose": "字节级只读归档的电影与剧集原件（排除出整机 tar 冷备，独立增量同步至 T7）。",
+      "kind": "media",
+      "browse": true,
+      "cleanup": false
+    },
+    {
+      "id": "trash",
+      "name": "回收站",
+      "path": "/opt/kino/data/trash",
+      "purpose": "已删除或释放片源暂存目录，14 天宽限期内可一键还原。",
+      "kind": "cache",
+      "browse": false,
+      "cleanup": true
+    },
+    {
+      "id": "cache",
+      "name": "衍生与转码缓存",
+      "path": "/opt/kino/data/cache",
+      "purpose": "HLS 临时分片、RTX 3070 离线轻量 MP4 导出版（兼供公网 L1 复用）、雪碧图、缩略图与 CUDA 缓存。",
+      "kind": "cache",
+      "browse": false,
+      "cleanup": true
+    },
+    {
+      "id": "uploads",
+      "name": "远端分片暂存",
+      "path": "/opt/kino/data/uploads",
+      "purpose": "未完成的 64-128 MiB 断点续传临时分片。",
+      "kind": "cache",
+      "browse": false,
+      "cleanup": true
+    },
+    {
+      "id": "config",
+      "name": "运行配置",
+      "path": "/opt/kino/config",
+      "purpose": "systemd 单元、环境变量、Nginx 路由与 Portal 声明。",
+      "kind": "config",
+      "browse": false,
+      "cleanup": false
+    },
+    {
+      "id": "bin",
+      "name": "服务程序",
+      "path": "/opt/kino/bin",
+      "purpose": "单一静态 Go 二进制（内嵌前端与 jassub WASM）。",
+      "kind": "binaries",
+      "browse": false,
+      "cleanup": false
+    }
+  ],
+  "apis": [
+    { "method": "GET", "path": "/healthz", "description": "直连数据库与 5 目录健康检查" },
+    { "method": "GET", "path": "/kino/healthz", "description": "前缀健康检查" },
+    { "method": "GET", "path": "/kino/api/home", "description": "放映厅首页聚合" },
+    { "method": "GET", "path": "/kino/api/works", "description": "片库查询、筛选与排序" },
+    { "method": "POST", "path": "/kino/api/playback/plan", "description": "L1/L2/L3 播放分级与会话创建" },
+    { "method": "GET", "path": "/kino/ingest/v1/diagnostics", "description": "Agent 独立 Bearer 鉴权只读诊断与入库通道" },
+    { "method": "GET", "path": "/kino/ext/v1/{token}/media", "description": "12h 单文件签名直链（外部播放器）" }
+  ]
+}

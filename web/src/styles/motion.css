@@ -1,0 +1,206 @@
+/* Shared Zero-Dependency Motion Grammar */
+
+.motion-press:active:not(:disabled) {
+  transform: scale(0.96);
+  transition-duration: 70ms;
+}
+
+/* Smooth Grid-Template-Rows Collapse (L1 In-Place Expansion) */
+.motion-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  flex-shrink: 0;
+  transition:
+    grid-template-rows var(--k-dur-reveal) var(--k-ease),
+    opacity var(--k-dur-fast) ease;
+}
+.motion-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.motion-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Shared Sliding Indicator (::before measured via offsetParent) */
+.motion-tabs {
+  position: relative;
+  isolation: isolate;
+}
+.motion-tabs::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--motion-indicator-width, 0px);
+  height: var(--motion-indicator-height, 0px);
+  transform: translate3d(var(--motion-indicator-x, 0px), var(--motion-indicator-y, 0px), 0);
+  border-radius: var(--motion-indicator-radius, 999px);
+  background: var(--motion-indicator-color, var(--k-ivory));
+  opacity: var(--motion-indicator-visible, 0);
+  pointer-events: none;
+  z-index: -1;
+  transition:
+    transform var(--motion-indicator-duration, 0ms) var(--k-ease),
+    width var(--motion-indicator-duration, 0ms) var(--k-ease),
+    height var(--motion-indicator-duration, 0ms) var(--k-ease),
+    opacity var(--k-dur-fast) ease;
+}
+
+/* Inline Status / Label Blur Swap */
+.motion-blur-in {
+  display: inline-flex;
+  align-items: center;
+  gap: inherit;
+  animation: kino-blur-in 175ms var(--k-ease) both;
+}
+@keyframes kino-blur-in {
+  from {
+    opacity: 0;
+    filter: blur(3px);
+    transform: translateY(2px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Presence Enter & Exit Retention Variants */
+.motion-presence[data-motion="popover"] {
+  transform-origin: var(--popover-origin, top right);
+  animation: kino-popover-in 180ms var(--k-ease) both;
+}
+.motion-presence[data-motion="popover"][data-presence="exiting"] {
+  animation: kino-popover-out var(--motion-exit-duration, 150ms) ease both;
+}
+@keyframes kino-popover-in {
+  from { opacity: 0; transform: translateY(-6px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes kino-popover-out {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(-4px) scale(0.97); }
+}
+
+.motion-presence[data-motion="sheet"] {
+  animation: kino-sheet-in 260ms var(--k-ease) both;
+}
+.motion-presence[data-motion="sheet"][data-presence="exiting"] {
+  animation: kino-sheet-out var(--motion-exit-duration, 180ms) ease both;
+}
+@keyframes kino-sheet-in {
+  from { transform: translate3d(0, 100%, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+@keyframes kino-sheet-out {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(0, 100%, 0); }
+}
+
+.motion-presence[data-motion="scrim"] {
+  animation: kino-fade-in 180ms ease both;
+}
+.motion-presence[data-motion="scrim"][data-presence="exiting"] {
+  animation: kino-fade-out var(--motion-exit-duration, 160ms) ease both;
+}
+@keyframes kino-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes kino-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+.motion-presence[data-motion="inspector"] {
+  animation: kino-inspector-in 260ms var(--k-ease) both;
+}
+.motion-presence[data-motion="inspector"][data-presence="exiting"] {
+  animation: kino-inspector-out var(--motion-exit-duration, 180ms) ease both;
+}
+@keyframes kino-inspector-in {
+  from { transform: translateX(100%); opacity: 0.7; }
+  to { transform: translateX(0); opacity: 1; }
+}
+@keyframes kino-inspector-out {
+  from { transform: translateX(0); opacity: 1; }
+  to { transform: translateX(100%); opacity: 0.5; }
+}
+
+.motion-presence[data-motion="dialog"] {
+  animation: kino-dialog-in 210ms var(--k-ease) both;
+}
+.motion-presence[data-motion="dialog"][data-presence="exiting"] {
+  animation: kino-dialog-out var(--motion-exit-duration, 150ms) ease both;
+}
+@keyframes kino-dialog-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.975); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes kino-dialog-out {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(6px) scale(0.985); }
+}
+
+.motion-presence[data-motion="dock"] {
+  animation: kino-dock-in 220ms var(--k-ease) both;
+}
+.motion-presence[data-motion="dock"][data-presence="exiting"] {
+  animation: kino-dock-out var(--motion-exit-duration, 160ms) ease both;
+}
+@keyframes kino-dock-in {
+  from { opacity: 0; transform: translate3d(-50%, 16px, 0) scale(0.98); }
+  to { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1); }
+}
+@keyframes kino-dock-out {
+  from { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(-50%, 14px, 0) scale(0.98); }
+}
+
+.view-enter {
+  animation: kino-view-in 200ms var(--k-ease);
+}
+@keyframes kino-view-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Vertical Rolling Digit Counter */
+.motion-number {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.motion-digit-window {
+  display: inline-flex;
+  height: 1.1em;
+  line-height: 1.1;
+  overflow: hidden;
+}
+.motion-digit-track {
+  display: flex;
+  flex-direction: column;
+  transform: translateY(calc(var(--digit, 0) * -1.1em));
+  transition: transform var(--k-dur-reveal) var(--k-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .motion-collapse,
+  .motion-tabs::before,
+  .motion-digit-track {
+    transition: none !important;
+  }
+  .motion-blur-in,
+  .motion-presence,
+  .view-enter {
+    animation: none !important;
+  }
+  .motion-press:active {
+    transform: none !important;
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "Kino",
+  "short_name": "Kino",
+  "description": "个人电影与剧集库及跨端播放器",
+  "start_url": "/kino/",
+  "scope": "/kino/",
+  "display": "standalone",
+  "background_color": "#08090c",
+  "theme_color": "#08090c",
+  "icons": [
+    {
+      "src": "/kino/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/kino/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

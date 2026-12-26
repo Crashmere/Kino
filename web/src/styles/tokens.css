@@ -1,0 +1,86 @@
+:root {
+  /* Cinema Surface Ladder — hierarchy by tonal luminance, not nested borders */
+  --k-void: #040507;
+  --k-bg: #08090c;
+  --k-bg-elevated: rgba(9, 11, 15, 0.82);
+  --k-surface: #101218;
+  --k-surface-2: #171a23;
+  --k-surface-3: #212532;
+  --k-surface-hover: rgba(255, 255, 255, 0.055);
+  --k-surface-active: rgba(255, 255, 255, 0.095);
+
+  /* Subtle Hairlines */
+  --k-hairline: rgba(255, 255, 255, 0.07);
+  --k-hairline-strong: rgba(255, 255, 255, 0.14);
+
+  /* Ink Hierarchy */
+  --k-text: #f4f2ec;
+  --k-text-2: #9fa4b2;
+  --k-text-3: #646a78;
+
+  /* Brand & Semantic Accents */
+  --k-ivory: #f3efe6;
+  --k-ivory-fg: #090a0d;
+  --k-accent: #d96846;
+  --k-accent-text: #ffae94;
+  --k-accent-soft: rgba(217, 104, 70, 0.14);
+  --k-accent-border: rgba(217, 104, 70, 0.42);
+  --k-gold: #e5b769;
+  --k-gold-soft: rgba(229, 183, 105, 0.14);
+  --k-gold-border: rgba(229, 183, 105, 0.42);
+  --k-success: #58b888;
+  --k-success-soft: rgba(88, 184, 136, 0.14);
+  --k-danger: #e25c54;
+  --k-danger-text: #ff948c;
+  --k-danger-soft: rgba(226, 92, 84, 0.14);
+  --k-info: #6aa4e8;
+  --k-input-bg: #0a0c11;
+  --k-quote-ink: #fff9ec;
+  --k-quote-sub: rgba(232, 220, 196, 0.86);
+
+  /* 5-Directory Telemetry Bar Palette */
+  --k-bar-media: #d96846;
+  --k-bar-catalog: #58b888;
+  --k-bar-cache: #6aa4e8;
+  --k-bar-trash: #e5b769;
+  --k-bar-uploads: #b388eb;
+
+  /* Typography */
+  --k-font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --k-font-serif: "Baskerville", "Palatino Linotype", "Songti SC", "Noto Serif SC", Georgia, serif;
+  --k-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Radii & Shadows */
+  --k-radius-xs: 6px;
+  --k-radius-sm: 10px;
+  --k-radius-md: 14px;
+  --k-radius-lg: 18px;
+  --k-radius-xl: 24px;
+  --k-shadow-card: 0 12px 32px rgba(0, 0, 0, 0.46);
+  --k-shadow-popover: 0 18px 48px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.11);
+  --k-shadow-float: 0 28px 72px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 255, 255, 0.12);
+
+  /* Layout Geometry */
+  --k-topbar-h: 64px;
+  --k-mobile-tabbar-h: 62px;
+  --k-container-max: 1380px;
+  --k-pad-x: clamp(16px, 3vw, 44px);
+
+  /* Motion Curves & Timings */
+  --k-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --k-ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --k-dur-fast: 140ms;
+  --k-dur-base: 220ms;
+  --k-dur-reveal: 250ms;
+  --k-dur-exit: 160ms;
+
+  /* Global Z-Index Ladder */
+  --z-topbar: 30;
+  --z-batch-dock: 38;
+  --z-mobile-nav: 42;
+  --z-popover: 55;
+  --z-inspector-scrim: 62;
+  --z-inspector: 66;
+  --z-dialog: 78;
+  --z-toast: 92;
+}

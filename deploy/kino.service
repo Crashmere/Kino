@@ -1,0 +1,22 @@
+[Unit]
+Description=Kino personal cinema library and cross-device player
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/kino
+ExecStart=/opt/kino/bin/kino serve --addr 127.0.0.1:18091 --data /opt/kino/data --prefix /kino/
+EnvironmentFile=-/opt/kino/config/kino.env
+Environment=TZ=Asia/Shanghai
+Environment=GOMEMLIMIT=768MiB
+Environment=CUDA_CACHE_PATH=/opt/kino/data/cache/cuda
+Environment=CUDA_CACHE_MAXSIZE=33554432
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+Nice=5
+MemoryMax=4G
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

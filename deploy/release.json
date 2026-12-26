@@ -1,0 +1,9 @@
+{
+  "app": "kino",
+  "port": 18091,
+  "build": [
+    "make",
+    "linux"
+  ],
+  "binary": "bin/kino-linux-amd64"
+}

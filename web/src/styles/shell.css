@@ -181,9 +181,12 @@
   position: fixed;
   z-index: var(--z-popover);
   min-width: 240px;
-  max-width: min(360px, calc(100vw - 24px));
+  max-width: min(380px, calc(100vw - 24px));
+  max-height: min(76vh, 560px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border-radius: var(--k-radius-lg);
-  background: rgba(19, 22, 30, 0.96);
+  background: rgba(17, 20, 28, 0.95);
   backdrop-filter: blur(26px) saturate(140%);
   -webkit-backdrop-filter: blur(26px) saturate(140%);
   box-shadow: var(--k-shadow-popover);

@@ -411,7 +411,53 @@ func parseASSCues(text string) []SubtitleCue {
 		}
 		return cues[i].EndSec < cues[j].EndSec
 	})
-	return cues
+	return mergeBilingualCues(cues)
+}
+
+func mergeBilingualCues(cues []SubtitleCue) []SubtitleCue {
+	if len(cues) < 2 {
+		return cues
+	}
+	out := make([]SubtitleCue, 0, len(cues))
+	for i := 0; i < len(cues); i++ {
+		cur := cues[i]
+		if i+1 < len(cues) {
+			nxt := cues[i+1]
+			startDiff := cur.Sec - nxt.Sec
+			if startDiff < 0 {
+				startDiff = -startDiff
+			}
+			endDiff := cur.EndSec - nxt.EndSec
+			if endDiff < 0 {
+				endDiff = -endDiff
+			}
+			if startDiff <= 0.15 && endDiff <= 0.35 && cur.En == "" && nxt.En == "" {
+				curCJK := hasCJK(cur.FullText)
+				nxtCJK := hasCJK(nxt.FullText)
+				if curCJK != nxtCJK {
+					zh, en := cur.FullText, nxt.FullText
+					if !curCJK {
+						zh, en = nxt.FullText, cur.FullText
+					}
+					merged := cur
+					if nxt.Sec < merged.Sec {
+						merged.Sec = nxt.Sec
+					}
+					if nxt.EndSec > merged.EndSec {
+						merged.EndSec = nxt.EndSec
+					}
+					merged.Zh = zh
+					merged.En = en
+					merged.FullText = zh + "\n" + en
+					out = append(out, merged)
+					i++
+					continue
+				}
+			}
+		}
+		out = append(out, cur)
+	}
+	return out
 }
 
 func parseASSTimestamp(s string) float64 {

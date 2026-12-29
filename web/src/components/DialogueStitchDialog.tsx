@@ -101,11 +101,15 @@ export function DialogueStitchDialog({ open, onClose, workTitle, mediaId, frames
             border: '1px solid var(--k-hairline-strong)',
           }}
         >
-          {frames.map((frame, i) =>
-            i === 0 ? (
+          {frames.map((frame, i) => {
+            const previewSrc =
+              !frame.highlightId && mediaId && frame.sec != null
+                ? kinoApi.framePreviewUrl(mediaId, frame.sec)
+                : frame.stillUrl;
+            return i === 0 ? (
               <div key={i} style={{ position: 'relative', aspectRatio: '16 / 9', overflow: 'hidden' }}>
-                {frame.stillUrl && (
-                  <img src={frame.stillUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                {previewSrc && (
+                  <img src={previewSrc} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                 )}
                 <div className="hl-quote-overlay">
                   <div style={{ fontSize: 15, fontWeight: 500, color: '#fff9ec', textShadow: '0 2px 8px #000' }}>
@@ -124,16 +128,16 @@ export function DialogueStitchDialog({ open, onClose, workTitle, mediaId, frames
                   borderTop: '1px solid rgba(255,255,255,0.08)',
                 }}
               >
-                {frame.stillUrl && (
+                {previewSrc && (
                   <img
-                    src={frame.stillUrl}
+                    src={previewSrc}
                     alt=""
                     style={{
                       width: '100%',
                       height: '100%',
                       objectFit: 'cover',
                       objectPosition: 'center 85%',
-                      filter: 'brightness(0.45)',
+                      filter: 'brightness(0.58)',
                     }}
                   />
                 )}
@@ -155,8 +159,8 @@ export function DialogueStitchDialog({ open, onClose, workTitle, mediaId, frames
                   <div style={{ fontSize: 11.5, color: 'rgba(232,220,196,0.86)', marginTop: 2 }}>{frame.en}</div>
                 </div>
               </div>
-            ),
-          )}
+            );
+          })}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>

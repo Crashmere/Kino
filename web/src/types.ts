@@ -410,6 +410,9 @@ export interface PlaybackPlan {
   };
   qualities: { id: string; label: string; maxHeight: number; bitrateKbps: number }[];
   activeQuality: string;
+  isTranscoding?: boolean;
+  transcodeReason?: string;
+  autoDownscaled?: boolean;
 }
 
 export interface SearchResult {

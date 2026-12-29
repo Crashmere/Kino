@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,7 @@ type QualityProfile struct {
 
 var QualityProfiles = []QualityProfile{
 	{ID: "orig", Label: "原画", MaxHeight: 0, BitrateKbps: 0},
+	{ID: "1080p_12m", Label: "1080p 12M 高码", MaxHeight: 1080, BitrateKbps: 12000},
 	{ID: "1080p_8m", Label: "1080p 8M", MaxHeight: 1080, BitrateKbps: 8000},
 	{ID: "1080p_5m", Label: "1080p 5M", MaxHeight: 1080, BitrateKbps: 5000},
 	{ID: "720p_4m", Label: "720p 4M", MaxHeight: 720, BitrateKbps: 4000},
@@ -86,6 +89,9 @@ type PlanResponse struct {
 	NerdStats        NerdStatsDTO          `json:"nerdStats"`
 	Qualities        []QualityProfile      `json:"qualities"`
 	ActiveQuality    string                `json:"activeQuality"`
+	IsTranscoding    bool                  `json:"isTranscoding"`
+	TranscodeReason  string                `json:"transcodeReason,omitempty"`
+	AutoDownscaled   bool                  `json:"autoDownscaled,omitempty"`
 }
 
 type HLSSession struct {
@@ -98,6 +104,7 @@ type HLSSession struct {
 	BurnSubStream int // >=0 when burning PGS/VOBSUB
 	StartSec      float64
 	CPUFallback   bool
+	OpenCLTonemap bool
 	LastSeen      time.Time
 
 	lifecycleMu sync.Mutex
@@ -267,6 +274,59 @@ func (m *HLSManager) GetSession(sid string) *HLSSession {
 	return s
 }
 
+func mediaFPS(rec *store.MediaRecord) float64 {
+	if rec != nil && rec.FPSDen > 0 && rec.FPSNum > 0 {
+		fps := float64(rec.FPSNum) / float64(rec.FPSDen)
+		if fps > 1 && fps <= 240 {
+			return fps
+		}
+	}
+	return 23.976
+}
+
+// probeNearestKeyframe resolves the exact preceding keyframe PTS for frame-accurate L2 remux seeks.
+func probeNearestKeyframe(ctx context.Context, mediaPath string, targetSec float64) (float64, bool) {
+	if targetSec <= 1.0 {
+		return 0, true
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	from := targetSec - 10.0
+	if from < 0 {
+		from = 0
+	}
+	interval := fmt.Sprintf("%.3f%%+12", from)
+	cmd := exec.CommandContext(pCtx, "ffprobe",
+		"-v", "error",
+		"-read_intervals", interval,
+		"-select_streams", "v:0",
+		"-skip_frame", "nokey",
+		"-show_entries", "frame=pts_time",
+		"-of", "csv=p=0",
+		mediaPath,
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return targetSec, false
+	}
+	best := -1.0
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), ","))
+		if line == "" || line == "N/A" {
+			continue
+		}
+		if v, err := strconv.ParseFloat(line, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if v <= targetSec+0.05 && v > best {
+				best = v
+			}
+		}
+	}
+	if best >= 0 {
+		return best, true
+	}
+	return targetSec, false
+}
+
 func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanResponse, error) {
 	work, err := m.store.GetWorkDetail(ctx, req.WorkID)
 	if err != nil {
@@ -301,10 +361,21 @@ func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanRe
 		return nil, store.ErrNotFound("媒体信息缺失")
 	}
 
-	qID := strings.TrimSpace(req.Quality)
+	isHDRSource := rec.HDRType != "" && rec.HDRType != "sdr"
+	needHDRToneMap := isHDRSource && !req.Caps.HDR
+	is4KSource := rec.Width >= 3000 || rec.Height >= 1600
+	fps := mediaFPS(rec)
+
+	explicitQuality := strings.TrimSpace(req.Quality)
+	qID := explicitQuality
+	autoDownscaled := false
 	if qID == "" {
 		if req.IsPublic {
 			qID = m.store.GetStringSetting(ctx, "public_max_quality", "1080p_8m")
+		} else if needHDRToneMap && is4KSource && fps > 31.0 {
+			// 4K >30fps HDR/DV (e.g. 60fps Dolby Vision): default to GPU 1080p 12M for instant <3s startup & smooth realtime playback
+			qID = "1080p_12m"
+			autoDownscaled = true
 		} else {
 			qID = "orig"
 		}
@@ -353,6 +424,7 @@ func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanRe
 		Chapters:        mi.Chapters,
 		Qualities:       QualityProfiles,
 		ActiveQuality:   profile.ID,
+		AutoDownscaled:  autoDownscaled,
 	}
 	if rec.HasSprite && rec.SpriteVTT != "" {
 		resp.SpriteVTTURL = fmt.Sprintf("%s/api/media/%s/sprites/%s", prefix, rec.ID, rec.SpriteVTT)
@@ -381,7 +453,6 @@ func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanRe
 	if vc == "h264" && rec.BitDepth > 8 {
 		videoNative = false
 	}
-	needHDRToneMap := rec.HDRType != "" && rec.HDRType != "sdr" && !req.Caps.HDR
 	containerNative := strings.Contains(strings.ToLower(rec.Container), "mp4") || strings.Contains(strings.ToLower(rec.Container), "mov") || strings.Contains(strings.ToLower(rec.Container), "webm")
 
 	// Priority 2: L1 Direct Play original file (only when container/video/audio are native AND primary audio track is selected)
@@ -405,6 +476,13 @@ func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanRe
 		tier = "L2"
 	}
 
+	actualStart := req.StartSec
+	if tier == "L2" && actualStart > 1.0 {
+		if kf, ok := probeNearestKeyframe(ctx, rec.AbsPath, actualStart); ok {
+			actualStart = kf
+		}
+	}
+
 	sid := store.NewID("hls_", 6)
 	sessDir := filepath.Join(m.cfg.HLSDir(), sid)
 	if err := os.MkdirAll(sessDir, 0o755); err != nil {
@@ -418,7 +496,7 @@ func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanRe
 		Profile:       profile,
 		AudioStream:   audioStream,
 		BurnSubStream: burnSubStream,
-		StartSec:      req.StartSec,
+		StartSec:      actualStart,
 		LastSeen:      time.Now(),
 	}
 
@@ -434,7 +512,7 @@ func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanRe
 	}
 
 	sess.lifecycleMu.Lock()
-	err = m.startFFmpegLocked(sess, req.StartSec)
+	playlistName, err := m.startFFmpegLocked(sess, actualStart)
 	sess.lifecycleMu.Unlock()
 	if err != nil {
 		m.gpu.ReleaseLive(sid)
@@ -451,7 +529,8 @@ func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanRe
 	resp.SessionID = sid
 	resp.Tier = tier
 	resp.StreamType = "hls"
-	resp.StreamURL = fmt.Sprintf("%s/api/playback/hls/%s/index.m3u8", prefix, sid)
+	resp.StartSec = actualStart
+	resp.StreamURL = fmt.Sprintf("%s/api/playback/hls/%s/%s", prefix, sid, playlistName)
 	if tier == "L2" {
 		resp.NerdStats = NerdStatsDTO{
 			Tier:      "L2",
@@ -461,20 +540,35 @@ func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanRe
 			Gateway:   req.Gateway,
 		}
 	} else {
+		resp.IsTranscoding = true
 		engine := "RTX 3070 NVENC fMP4"
-		if sess.CPUFallback {
+		if sess.OpenCLTonemap {
+			engine = "RTX 3070 OpenCL+NVENC"
+		} else if sess.CPUFallback {
 			engine = "CPU libx264 回退 fMP4"
 		}
-		br := fmt.Sprintf("%.1f Mbps", float64(profile.BitrateKbps)/1000.0)
-		if profile.BitrateKbps == 0 {
-			br = fmt.Sprintf("%.1f Mbps", mi.BitrateMbps)
-		}
+		targetKbps := targetTranscodeBitrate(rec, profile)
+		br := fmt.Sprintf("%.1f Mbps", float64(targetKbps)/1000.0)
 		label := "L3 RTX 3070 实时转码"
+		reason := "码率/分辨率转码"
 		if burnGraphicSub {
 			label = "L3 图形字幕实时烧录"
-		} else if needHDRToneMap {
-			label = "L3 HDR→SDR 色调映射转码"
+			reason = "PGS/VOBSUB 图形字幕烧录"
+		} else if isHDRSource {
+			if rec.HDRType == "dv" {
+				label = "L3 杜比视界→SDR GPU 色调映射"
+				reason = "杜比视界→SDR 色调映射"
+			} else {
+				label = "L3 HDR→SDR GPU 色调映射"
+				reason = "HDR→SDR 色调映射"
+			}
+			if autoDownscaled {
+				reason += "（4K 高帧率自动 1080p 高码保流畅）"
+			}
+		} else if !videoNative {
+			reason = "视频编码兼容转码"
 		}
+		resp.TranscodeReason = reason
 		resp.NerdStats = NerdStatsDTO{
 			Tier:        "L3",
 			PathLabel:   label,
@@ -487,46 +581,88 @@ func (m *HLSManager) PlanAndStart(ctx context.Context, req PlanRequest) (*PlanRe
 	return resp, nil
 }
 
-func (m *HLSManager) SeekSession(sid string, targetSec float64) error {
+func targetTranscodeBitrate(rec *store.MediaRecord, profile QualityProfile) int {
+	if profile.BitrateKbps > 0 {
+		return profile.BitrateKbps
+	}
+	if rec != nil && (rec.Width >= 3000 || rec.Height >= 1600) {
+		return 14000
+	}
+	return 8000
+}
+
+func (m *HLSManager) SeekSession(sid string, targetSec float64) (streamURL string, actualStartSec float64, err error) {
 	s := m.GetSession(sid)
 	if s == nil {
-		return store.ErrNotFound("播放会话已结束")
+		return "", 0, store.ErrNotFound("播放会话已结束")
 	}
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 
 	if s.IsClosed() {
-		return store.ErrNotFound("播放会话已结束")
+		return "", 0, store.ErrNotFound("播放会话已结束")
 	}
 	m.stopProcessLocked(s)
 	if s.IsClosed() {
-		return store.ErrNotFound("播放会话已结束")
+		return "", 0, store.ErrNotFound("播放会话已结束")
 	}
-	if entries, err := os.ReadDir(s.Dir); err == nil {
-		for _, e := range entries {
-			_ = os.Remove(filepath.Join(s.Dir, e.Name()))
+
+	actualStart := targetSec
+	if actualStart < 0 {
+		actualStart = 0
+	}
+	if s.Tier == "L2" && actualStart > 1.0 {
+		if kf, ok := probeNearestKeyframe(context.Background(), s.Media.AbsPath, actualStart); ok {
+			actualStart = kf
 		}
 	}
-	s.StartSec = targetSec
+
+	s.StartSec = actualStart
 	if s.Tier == "L3" {
 		m.gpu.AcquireLive(s.ID, func() {
 			m.CloseSession(s.ID)
 		})
 	}
-	err := m.startFFmpegLocked(s, targetSec)
+	playlistName, err := m.startFFmpegLocked(s, actualStart)
 	if err != nil || (s.Tier == "L3" && s.CPUFallback) {
 		m.gpu.ReleaseLive(s.ID)
 	}
-	return err
+	if err != nil {
+		return "", 0, err
+	}
+
+	// Clean up older generation files after 4s so in-flight hls.js fetches never see 404
+	keepPrefix := strings.TrimSuffix(playlistName, "index.m3u8")
+	go func(dir, keep string) {
+		time.Sleep(4 * time.Second)
+		entries, rErr := os.ReadDir(dir)
+		if rErr != nil {
+			return
+		}
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), keep) {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}(s.Dir, keepPrefix)
+
+	prefix := strings.TrimSuffix(m.cfg.Prefix, "/")
+	return fmt.Sprintf("%s/api/playback/hls/%s/%s", prefix, s.ID, playlistName), actualStart, nil
 }
 
-func (m *HLSManager) startFFmpegLocked(s *HLSSession, startSec float64) error {
-	tryRun := func(useGPU bool, hdrFallback bool) error {
+func (m *HLSManager) startFFmpegLocked(s *HLSSession, startSec float64) (string, error) {
+	tryRun := func(useGPU bool, useOpenCL bool, hdrFallback bool) (string, error) {
 		if s.IsClosed() {
-			return store.ErrNotFound("播放会话已结束")
+			return "", store.ErrNotFound("播放会话已结束")
 		}
+		s.mu.Lock()
+		s.gen++
+		myGen := s.gen
+		s.mu.Unlock()
+
+		playlistName := fmt.Sprintf("g%d_index.m3u8", myGen)
 		runCtx, cancel := context.WithCancel(context.Background())
-		args := m.buildHLSArgs(s, startSec, useGPU, hdrFallback)
+		args := m.buildHLSArgs(s, startSec, myGen, useGPU, useOpenCL, hdrFallback)
 		cmd := exec.CommandContext(runCtx, "ffmpeg", args...)
 		cmd.Dir = s.Dir
 		cmd.Env = append(os.Environ(),
@@ -537,18 +673,17 @@ func (m *HLSManager) startFFmpegLocked(s *HLSSession, startSec float64) error {
 		cmd.Stderr = &stderr
 		if err := cmd.Start(); err != nil {
 			cancel()
-			return err
+			return "", err
 		}
 
 		waitDone := make(chan struct{})
 		doneCh := make(chan error, 1)
 		s.mu.Lock()
-		s.gen++
-		myGen := s.gen
 		s.cmd = cmd
 		s.cancel = cancel
 		s.waitDone = waitDone
 		s.CPUFallback = !useGPU && s.Tier == "L3"
+		s.OpenCLTonemap = useGPU && useOpenCL && s.Tier == "L3"
 		s.mu.Unlock()
 
 		go func() {
@@ -564,66 +699,100 @@ func (m *HLSManager) startFFmpegLocked(s *HLSSession, startSec float64) error {
 			}
 		}()
 
-		playlist := filepath.Join(s.Dir, "index.m3u8")
-		deadline := time.Now().Add(10 * time.Second)
+		playlist := filepath.Join(s.Dir, playlistName)
+		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			if s.IsClosed() {
 				m.stopProcessLocked(s)
-				return store.ErrNotFound("播放会话已结束")
+				return "", store.ErrNotFound("播放会话已结束")
 			}
 			if info, err := os.Stat(playlist); err == nil && info.Size() > 20 {
-				return nil
+				return playlistName, nil
 			}
 			select {
 			case err := <-doneCh:
 				cancel()
 				if err == nil {
 					if info, serr := os.Stat(playlist); serr == nil && info.Size() > 20 {
-						return nil
+						return playlistName, nil
 					}
 				}
 				msg := strings.TrimSpace(stderr.String())
 				if len(msg) > 300 {
 					msg = msg[len(msg)-300:]
 				}
-				return fmt.Errorf("ffmpeg exited early: %s (%v)", msg, err)
-			case <-time.After(150 * time.Millisecond):
+				return "", fmt.Errorf("ffmpeg exited early: %s (%v)", msg, err)
+			case <-time.After(120 * time.Millisecond):
 			}
 		}
 		if info, err := os.Stat(playlist); err == nil && info.Size() > 20 {
-			return nil
+			return playlistName, nil
 		}
 		m.stopProcessLocked(s)
-		return fmt.Errorf("ffmpeg timed out waiting for index.m3u8: %s", strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("ffmpeg timed out waiting for %s: %s", playlistName, strings.TrimSpace(stderr.String()))
 	}
 
 	if s.Tier == "L2" {
-		return tryRun(false, false)
+		return tryRun(false, false, false)
 	}
-	err := tryRun(true, false)
-	if err != nil && s.Media.HDRType != "" && s.Media.HDRType != "sdr" {
-		err = tryRun(true, true)
+
+	isHDR := s.Media.HDRType != "" && s.Media.HDRType != "sdr"
+	var pl string
+	var err error
+	if isHDR && s.BurnSubStream < 0 {
+		// Preferred: RTX 3070 CUDA decode + GPU OpenCL HDR/DV -> SDR tonemapping + NVENC
+		pl, err = tryRun(true, true, false)
+		if err == nil {
+			return pl, nil
+		}
+		log.Printf("[kino/hls] GPU OpenCL tonemap failed for %s (%v), trying NVENC+zscale", s.ID, err)
+	}
+
+	pl, err = tryRun(true, false, false)
+	if err != nil && isHDR {
+		pl, err = tryRun(true, false, true)
 	}
 	if err != nil {
 		log.Printf("[kino/hls] NVENC start failed for %s (%v), falling back to CPU libx264", s.ID, err)
-		err2 := tryRun(false, false)
-		if err2 != nil && s.Media.HDRType != "" && s.Media.HDRType != "sdr" {
-			err2 = tryRun(false, true)
+		pl2, err2 := tryRun(false, false, false)
+		if err2 != nil && isHDR {
+			pl2, err2 = tryRun(false, false, true)
 		}
-		return err2
+		return pl2, err2
 	}
-	return nil
+	return pl, nil
 }
 
-func (m *HLSManager) buildHLSArgs(s *HLSSession, startSec float64, useGPU bool, hdrFallback bool) []string {
-	args := []string{"-y", "-v", "error"}
-	if startSec > 1 {
+func (m *HLSManager) buildHLSArgs(s *HLSSession, startSec float64, gen uint64, useGPU bool, useOpenCL bool, hdrFallback bool) []string {
+	args := []string{"-nostdin", "-y", "-v", "error"}
+	isHDR := s.Media.HDRType != "" && s.Media.HDRType != "sdr"
+	useHybridSeek := s.Tier == "L3" && s.BurnSubStream < 0 && startSec > 2.5
+
+	if useOpenCL && useGPU && s.Tier == "L3" && isHDR && s.BurnSubStream < 0 {
+		args = append(args, "-init_hw_device", "opencl=ocl", "-filter_hw_device", "ocl")
+	}
+
+	if useHybridSeek {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", startSec-2.0))
+	} else if startSec > 0.5 {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", startSec))
 	}
-	if s.Tier == "L3" && useGPU && (s.Media.HDRType == "" || s.Media.HDRType == "sdr") && s.BurnSubStream < 0 {
-		args = append(args, "-hwaccel", "cuda")
+
+	if s.Tier == "L3" && useGPU && s.BurnSubStream < 0 {
+		if useOpenCL && isHDR {
+			if s.Profile.MaxHeight > 0 {
+				args = append(args, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
+			} else {
+				args = append(args, "-hwaccel", "cuda")
+			}
+		} else if !isHDR {
+			args = append(args, "-hwaccel", "cuda")
+		}
 	}
 	args = append(args, "-i", s.Media.AbsPath)
+	if useHybridSeek {
+		args = append(args, "-ss", "2.000")
+	}
 
 	audioMap := "0:a:0?"
 	if s.AudioStream >= 0 {
@@ -641,34 +810,45 @@ func (m *HLSManager) buildHLSArgs(s *HLSSession, startSec float64, useGPU bool, 
 			args = append(args, "-tag:v", "hvc1")
 		}
 	} else {
-		var filters []string
-		if s.Media.HDRType != "" && s.Media.HDRType != "sdr" {
-			filters = append(filters, HDRToneMapFilter(s.Media.HDRType, hdrFallback))
-		}
-		if s.Profile.MaxHeight > 0 {
-			filters = append(filters, fmt.Sprintf("scale=-2:min(ih\\,%d)", s.Profile.MaxHeight))
-		}
-		if s.BurnSubStream >= 0 {
-			baseChain := "[0:v:0]"
-			if len(filters) > 0 {
-				baseChain += strings.Join(filters, ",") + "[base];"
+		if useOpenCL && useGPU && isHDR && s.BurnSubStream < 0 {
+			var vf string
+			if s.Profile.MaxHeight > 0 {
+				vf = fmt.Sprintf(
+					"scale_cuda=-2:min(ih\\,%d):format=p010le,hwdownload,format=p010le,hwupload,tonemap_opencl=tonemap=hable:param=1.0:desat=0:t=bt709:m=bt709:p=bt709:format=nv12,hwdownload,format=nv12",
+					s.Profile.MaxHeight,
+				)
 			} else {
-				baseChain += "copy[base];"
+				vf = "format=p010le,hwupload,tonemap_opencl=tonemap=hable:param=1.0:desat=0:t=bt709:m=bt709:p=bt709:format=nv12,hwdownload,format=nv12"
 			}
-			fc := fmt.Sprintf("%s[0:%d][base]scale2ref[sub][base2];[base2][sub]overlay=eof_action=pass,format=yuv420p[vout]", baseChain, s.BurnSubStream)
-			args = append(args, "-filter_complex", fc, "-map", "[vout]", "-map", audioMap)
+			args = append(args, "-map", "0:v:0", "-map", audioMap, "-vf", vf, "-pix_fmt", "yuv420p")
 		} else {
-			args = append(args, "-map", "0:v:0", "-map", audioMap)
-			if len(filters) > 0 {
-				args = append(args, "-vf", strings.Join(filters, ","))
+			var filters []string
+			// Scale BEFORE CPU zscale+tonemap so downscaled HDR streams run 4x faster
+			if s.Profile.MaxHeight > 0 {
+				filters = append(filters, fmt.Sprintf("scale=-2:min(ih\\,%d)", s.Profile.MaxHeight))
 			}
-			args = append(args, "-pix_fmt", "yuv420p")
+			if isHDR {
+				filters = append(filters, HDRToneMapFilter(s.Media.HDRType, hdrFallback))
+			}
+			if s.BurnSubStream >= 0 {
+				baseChain := "[0:v:0]"
+				if len(filters) > 0 {
+					baseChain += strings.Join(filters, ",") + "[base];"
+				} else {
+					baseChain += "copy[base];"
+				}
+				fc := fmt.Sprintf("%s[0:%d][base]scale2ref[sub][base2];[base2][sub]overlay=eof_action=pass,format=yuv420p[vout]", baseChain, s.BurnSubStream)
+				args = append(args, "-filter_complex", fc, "-map", "[vout]", "-map", audioMap)
+			} else {
+				args = append(args, "-map", "0:v:0", "-map", audioMap)
+				if len(filters) > 0 {
+					args = append(args, "-vf", strings.Join(filters, ","))
+				}
+				args = append(args, "-pix_fmt", "yuv420p")
+			}
 		}
 
-		bitrate := s.Profile.BitrateKbps
-		if bitrate <= 0 {
-			bitrate = 8000
-		}
+		bitrate := targetTranscodeBitrate(s.Media, s.Profile)
 		if useGPU {
 			args = append(args,
 				"-c:v", "h264_nvenc",
@@ -689,19 +869,28 @@ func (m *HLSManager) buildHLSArgs(s *HLSSession, startSec float64, useGPU bool, 
 				"-bufsize", fmt.Sprintf("%dk", bitrate*2),
 			)
 		}
-		args = append(args, "-g", "96", "-keyint_min", "48", "-c:a", "aac", "-ac", "2", "-b:a", "192k")
+		fps := mediaFPS(s.Media)
+		gop := int(math.Round(fps * 2.0))
+		if gop < 48 {
+			gop = 48
+		}
+		if gop > 120 {
+			gop = 120
+		}
+		keyMin := gop / 2
+		args = append(args, "-g", strconv.Itoa(gop), "-keyint_min", strconv.Itoa(keyMin), "-c:a", "aac", "-ac", "2", "-b:a", "192k")
 	}
 
 	args = append(args,
 		"-f", "hls",
-		"-hls_time", "4",
+		"-hls_time", "2",
 		"-hls_list_size", "0",
 		"-hls_playlist_type", "event",
 		"-hls_segment_type", "fmp4",
-		"-hls_fmp4_init_filename", "init.mp4",
+		"-hls_fmp4_init_filename", fmt.Sprintf("g%d_init.mp4", gen),
 		"-hls_flags", "independent_segments+temp_file",
-		"-hls_segment_filename", "seg_%05d.m4s",
-		"index.m3u8",
+		"-hls_segment_filename", fmt.Sprintf("g%d_seg_%%05d.m4s", gen),
+		fmt.Sprintf("g%d_index.m3u8", gen),
 	)
 	return args
 }
@@ -800,7 +989,7 @@ func pickSubtitleTrack(subs []store.SubtitleDTO, explicitID string, work *store.
 			}
 		}
 	}
-	// Prefer non-forced text subtitle matching preference (avoid auto-selecting PGS/VOBSUB which forces L3 burn-in)
+	// Prefer non-forced text subtitle matching preference (avoid forcing L3 burn-in when text subs exist)
 	if prefLang != "" {
 		want := canonicalLang(prefLang)
 		for i := range subs {
@@ -824,5 +1013,24 @@ func pickSubtitleTrack(subs []store.SubtitleDTO, explicitID string, work *store.
 			return &subs[i]
 		}
 	}
-	return nil
+	// If the media ONLY has graphic subtitles (PGS/VOBSUB), auto-select preferred / Chinese track so movies like Silent Hill show subs out of the box
+	if prefLang != "" {
+		want := canonicalLang(prefLang)
+		for i := range subs {
+			if !subs[i].Forced && canonicalLang(subs[i].Lang) == want {
+				return &subs[i]
+			}
+		}
+	}
+	for i := range subs {
+		if !subs[i].Forced && store.IsZhLang(subs[i].Lang, subs[i].Label) {
+			return &subs[i]
+		}
+	}
+	for i := range subs {
+		if subs[i].Default {
+			return &subs[i]
+		}
+	}
+	return &subs[0]
 }

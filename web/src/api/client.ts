@@ -186,10 +186,11 @@ export const kinoApi = {
   }) => request<PlaybackPlan>('/api/playback/plan', { method: 'POST', body: JSON.stringify(body) }),
   heartbeatSession: (sid: string) =>
     request<{ ok: boolean }>(`/api/playback/sessions/${encodeURIComponent(sid)}/heartbeat`, { method: 'POST' }),
-  seekSession: (sid: string, startSec: number) =>
-    request<{ ok: boolean }>(`/api/playback/sessions/${encodeURIComponent(sid)}/seek`, {
+  seekSession: (sid: string, startSec: number, signal?: AbortSignal) =>
+    request<{ ok: boolean; startSec: number; streamUrl?: string }>(`/api/playback/sessions/${encodeURIComponent(sid)}/seek`, {
       method: 'POST',
       body: JSON.stringify({ startSec }),
+      signal,
     }),
   closeSession: (sid: string) =>
     fetch(`${API_PREFIX}/api/playback/sessions/${encodeURIComponent(sid)}`, {
@@ -235,6 +236,9 @@ export const kinoApi = {
     request<{ frames: FrameStripItem[]; hdrType: string }>(
       `/api/media/${encodeURIComponent(mediaId)}/frame-strip?tsMs=${Math.max(0, Math.round(tsMs))}`,
     ),
+  framePreviewUrl: (mediaId: string, sec: number) =>
+    `${API_PREFIX}/api/media/${encodeURIComponent(mediaId)}/frame?tsMs=${Math.max(0, Math.round(sec * 1000))}`,
+
   listHighlights: (params?: { q?: string; tag?: string; starred?: boolean; workId?: string }) => {
     const sp = new URLSearchParams();
     if (params?.q) sp.set('q', params.q);

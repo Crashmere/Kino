@@ -63,11 +63,12 @@ func (s *Server) apiSessionSeek(w http.ResponseWriter, r *http.Request) {
 		handleErr(w, err)
 		return
 	}
-	if err := s.hls.SeekSession(r.PathValue("sid"), in.StartSec); err != nil {
+	streamURL, actualStart, err := s.hls.SeekSession(r.PathValue("sid"), in.StartSec)
+	if err != nil {
 		handleErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "startSec": in.StartSec})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "startSec": actualStart, "streamUrl": streamURL})
 }
 
 func (s *Server) apiSessionClose(w http.ResponseWriter, r *http.Request) {

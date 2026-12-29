@@ -22,6 +22,7 @@ func (s *Server) registerHighlightsDiaryOpsRoutes(mux *http.ServeMux) {
 	// Highlights, 5-frame filmstrip, dialogue stitching, Markdown/Curio/Yuyan
 	mux.HandleFunc("GET /api/media/{mediaId}/frame-strip", s.apiFrameStrip)
 	mux.HandleFunc("GET /api/media/{mediaId}/frame-strip/{file}", s.apiServeFrameStripFile)
+	mux.HandleFunc("GET /api/media/{mediaId}/frame", s.apiSingleFramePreview)
 	mux.HandleFunc("GET /api/highlights", s.apiListHighlights)
 	mux.HandleFunc("POST /api/highlights", s.apiCreateHighlight)
 	mux.HandleFunc("GET /api/highlights/{id}/image", s.apiServeHighlightImage)
@@ -125,6 +126,41 @@ func (s *Server) apiServeFrameStripFile(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "public, max-age=300")
+	http.ServeFile(w, r, abs)
+}
+
+func (s *Server) apiSingleFramePreview(w http.ResponseWriter, r *http.Request) {
+	mediaID := r.PathValue("mediaId")
+	if !config.IsSafeID(mediaID) {
+		http.NotFound(w, r)
+		return
+	}
+	rec, err := s.store.GetMediaRecord(r.Context(), mediaID)
+	if err != nil {
+		handleErr(w, err)
+		return
+	}
+	tsMs, _ := strconv.ParseInt(r.URL.Query().Get("tsMs"), 10, 64)
+	if tsMs == 0 {
+		if sec, err := strconv.ParseFloat(r.URL.Query().Get("sec"), 64); err == nil {
+			tsMs = int64(sec * 1000)
+		}
+	}
+	if tsMs < 0 {
+		tsMs = 0
+	}
+	// Bucket to 100ms for cache reuse
+	bucket := (tsMs / 100) * 100
+	outDir := filepath.Join(s.cfg.TmpDir(), "preview_"+rec.ID)
+	abs := filepath.Join(outDir, fmt.Sprintf("p_%d.jpg", bucket))
+	if info, err := os.Stat(abs); err != nil || info.Size() == 0 {
+		if err := media.ExtractStill(r.Context(), rec.AbsPath, rec.HDRType, tsMs, abs, 640); err != nil {
+			handleErr(w, err)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "public, max-age=600")
 	http.ServeFile(w, r, abs)
 }
 

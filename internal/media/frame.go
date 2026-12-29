@@ -106,16 +106,16 @@ func ExtractStill(ctx context.Context, mediaPath, hdrType string, tsMs int64, ou
 		return nil
 	}
 
-	scalePart := ""
+	scalePre := ""
 	if maxWidth > 0 {
-		scalePart = fmt.Sprintf(",scale='min(iw,%d)':-2", maxWidth)
+		scalePre = fmt.Sprintf("scale='min(iw,%d)':-2,", maxWidth)
 	}
 
 	if hdrType != "" && hdrType != "sdr" {
-		if err := runExtract(HDRToneMapFilter(hdrType, false) + scalePart); err == nil {
+		if err := runExtract(scalePre + HDRToneMapFilter(hdrType, false)); err == nil {
 			return nil
 		}
-		if err := runExtract(HDRToneMapFilter(hdrType, true) + scalePart); err == nil {
+		if err := runExtract(scalePre + HDRToneMapFilter(hdrType, true)); err == nil {
 			return nil
 		}
 	}
@@ -150,20 +150,55 @@ func ExtractFrameStrip(ctx context.Context, mediaPath, hdrType string, fps float
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, err
 	}
+	startTs := centerTsMs - 2*frameDurMs
+	if startTs < 0 {
+		startTs = 0
+	}
+	pattern := filepath.Join(outDir, fmt.Sprintf("f_%d_%%d.jpg", centerTsMs))
+	runBatch := func(vf string) bool {
+		startSec := float64(startTs) / 1000.0
+		args := []string{"-nostdin", "-y", "-v", "error"}
+		if startSec > 2.5 {
+			args = append(args, "-ss", fmt.Sprintf("%.3f", startSec-2.0), "-i", mediaPath, "-ss", "2.000")
+		} else {
+			args = append(args, "-ss", fmt.Sprintf("%.3f", startSec), "-i", mediaPath)
+		}
+		args = append(args, "-frames:v", "5", "-vf", vf, "-q:v", "3", "-start_number", "0", pattern)
+		if exec.CommandContext(ctx, "ffmpeg", args...).Run() != nil {
+			return false
+		}
+		for i := 0; i < 5; i++ {
+			if info, err := os.Stat(filepath.Join(outDir, fmt.Sprintf("f_%d_%d.jpg", centerTsMs, i))); err != nil || info.Size() == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	batchOK := false
+	if hdrType != "" && hdrType != "sdr" {
+		batchOK = runBatch("scale='min(iw,640)':-2," + HDRToneMapFilter(hdrType, false)) ||
+			runBatch("scale='min(iw,640)':-2," + HDRToneMapFilter(hdrType, true))
+	}
+	if !batchOK {
+		batchOK = runBatch("scale='min(iw,640)':-2")
+	}
+
 	var out []struct {
 		Delta int
 		TsMs  int64
 		File  string
 	}
-	for _, d := range []int{-2, -1, 0, 1, 2} {
+	for i, d := range []int{-2, -1, 0, 1, 2} {
 		ts := centerTsMs + int64(d)*frameDurMs
 		if ts < 0 {
 			ts = 0
 		}
-		fname := fmt.Sprintf("f_%d_%d.jpg", centerTsMs, d+2)
+		fname := fmt.Sprintf("f_%d_%d.jpg", centerTsMs, i)
 		abs := filepath.Join(outDir, fname)
-		if err := ExtractStill(ctx, mediaPath, hdrType, ts, abs, 640); err != nil {
-			return nil, err
+		if !batchOK {
+			if err := ExtractStill(ctx, mediaPath, hdrType, ts, abs, 640); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, struct {
 			Delta int

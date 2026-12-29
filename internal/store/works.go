@@ -1559,7 +1559,7 @@ func (s *Store) loadMediaInfo(ctx context.Context, workID, episodeID string) (*M
 			if aRows.Scan(&a.ID, &a.Stream, &a.Codec, &a.Lang, &title, &label, &ch, &layout, &def) == nil {
 				a.Default = def == 1
 				if label != "" {
-					a.Label = label
+					a.Label = strings.ReplaceAll(label, "@@", "@")
 				} else if title != "" {
 					a.Label = title
 				} else {

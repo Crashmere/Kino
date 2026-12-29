@@ -332,11 +332,9 @@ func NormalizeMediaToCanonicalMP4(
 					"-bufsize", fmt.Sprintf("%dk", plan.MaxKbps*2),
 				)
 			}
+			// Tag BT.709 VUI via bitstream filter rather than -colorspace so FFmpeg 8 does not insert CPU auto_scale on cuda hwframes
 			args = append(args,
-				"-colorspace", "bt709",
-				"-color_primaries", "bt709",
-				"-color_trc", "bt709",
-				"-color_range", "tv",
+				"-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
 			)
 		}
 

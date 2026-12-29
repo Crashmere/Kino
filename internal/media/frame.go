@@ -94,7 +94,7 @@ func ExtractStill(ctx context.Context, mediaPath, hdrType string, tsMs int64, ou
 	tsStr := fmt.Sprintf("%.3f", float64(tsMs)/1000.0)
 
 	runExtract := func(vf string) error {
-		args := []string{"-y", "-v", "error", "-ss", tsStr, "-i", mediaPath, "-frames:v", "1"}
+		args := []string{"-nostdin", "-y", "-v", "error", "-ss", tsStr, "-i", mediaPath, "-map", "0:v:0", "-frames:v", "1"}
 		if vf != "" {
 			args = append(args, "-vf", vf)
 		}
@@ -106,9 +106,9 @@ func ExtractStill(ctx context.Context, mediaPath, hdrType string, tsMs int64, ou
 		return nil
 	}
 
-	scalePre := ""
+	scalePre := "scale=trunc(iw*sar/2)*2:ih,setsar=1,"
 	if maxWidth > 0 {
-		scalePre = fmt.Sprintf("scale='min(iw,%d)':-2,", maxWidth)
+		scalePre = fmt.Sprintf("scale='min(trunc(iw*sar/2)*2,%d)':-2,setsar=1,", maxWidth)
 	}
 
 	if hdrType != "" && hdrType != "sdr" {
@@ -120,9 +120,9 @@ func ExtractStill(ctx context.Context, mediaPath, hdrType string, tsMs int64, ou
 		}
 	}
 
-	vf := ""
+	vf := "scale=trunc(iw*sar/2)*2:ih,setsar=1"
 	if maxWidth > 0 {
-		vf = fmt.Sprintf("scale='min(iw,%d)':-2", maxWidth)
+		vf = fmt.Sprintf("scale='min(trunc(iw*sar/2)*2,%d)':-2,setsar=1", maxWidth)
 	}
 	return runExtract(vf)
 }

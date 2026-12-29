@@ -178,6 +178,29 @@ export function WorkDetailView({ workId }: { workId?: string }) {
   // L2 Anchored Popovers
   const [extOpen, setExtOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportAudioId, setExportAudioId] = useState('');
+  const [exportSubMode, setExportSubMode] = useState<'none' | 'soft' | 'burn'>('soft');
+  const [exportSubId, setExportSubId] = useState('');
+
+  const exportAudioTracks = targetMedia?.audioTracks ?? [];
+  const exportAllSubs = targetMedia?.subtitles ?? [];
+  const exportTextSubs = useMemo(
+    () => exportAllSubs.filter((s) => s.format !== 'PGS' && s.format !== 'VOBSUB'),
+    [exportAllSubs],
+  );
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const defAudio = exportAudioTracks.find((a) => a.default)?.id ?? exportAudioTracks[0]?.id ?? '';
+    setExportAudioId(defAudio);
+    if (exportTextSubs.length > 0) {
+      setExportSubMode('soft');
+      setExportSubId(exportTextSubs[0].id);
+    } else {
+      setExportSubMode('none');
+      setExportSubId(exportAllSubs[0]?.id ?? '');
+    }
+  }, [exportOpen, targetMedia?.mediaId]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [mdPopoverOpen, setMdPopoverOpen] = useState(false);
   const [releaseConfirmOpen, setReleaseConfirmOpen] = useState(false);
@@ -976,24 +999,99 @@ export function WorkDetailView({ workId }: { workId?: string }) {
       </AnchoredPopover>
 
       {/* L2 Offline Export Popover */}
-      <AnchoredPopover open={exportOpen} onClose={() => setExportOpen(false)} anchorRef={exportBtnRef} align="left" width={310} sheetTitle="RTX 3070 离线轻量导出">
+      <AnchoredPopover open={exportOpen} onClose={() => setExportOpen(false)} anchorRef={exportBtnRef} align="left" width={340} sheetTitle="RTX 3070 离线轻量导出">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <p style={{ fontSize: 12, color: 'var(--k-text-2)', lineHeight: 1.55 }}>
             无硬烧字幕的轻量 MP4 同时可供 vps / ali 公网在线播放 L1 零转码直接复用（保留 7 天）。
           </p>
+          {exportAudioTracks.length > 1 && (
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--k-text-3)' }}>
+              <span>导出音轨</span>
+              <select
+                className="k-input"
+                style={{ height: 34, fontSize: 12.5, padding: '0 10px' }}
+                value={exportAudioId}
+                onChange={(e) => setExportAudioId(e.target.value)}
+              >
+                {exportAudioTracks.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.label} ({a.codec} · {a.channels})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <div style={{ display: 'grid', gridTemplateColumns: exportSubMode !== 'none' && (exportSubMode === 'soft' ? exportTextSubs.length : exportAllSubs.length) > 0 ? '110px 1fr' : '1fr', gap: 8 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--k-text-3)' }}>
+              <span>字幕处理</span>
+              <select
+                className="k-input"
+                style={{ height: 34, fontSize: 12.5, padding: '0 10px' }}
+                value={exportSubMode}
+                onChange={(e) => {
+                  const next = e.target.value as 'none' | 'soft' | 'burn';
+                  setExportSubMode(next);
+                  if (next === 'soft') {
+                    if (!exportTextSubs.some((s) => s.id === exportSubId)) {
+                      setExportSubId(exportTextSubs[0]?.id ?? '');
+                    }
+                  } else if (next === 'burn') {
+                    if (!exportAllSubs.some((s) => s.id === exportSubId)) {
+                      setExportSubId(exportAllSubs[0]?.id ?? '');
+                    }
+                  }
+                }}
+              >
+                <option value="none">不封装字幕</option>
+                <option value="soft" disabled={exportTextSubs.length === 0}>软字幕</option>
+                <option value="burn" disabled={exportAllSubs.length === 0}>硬烧字幕</option>
+              </select>
+            </label>
+            {exportSubMode !== 'none' && (exportSubMode === 'soft' ? exportTextSubs : exportAllSubs).length > 0 && (
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--k-text-3)', minWidth: 0 }}>
+                <span>选择字幕轨</span>
+                <select
+                  className="k-input"
+                  style={{ height: 34, fontSize: 12.5, padding: '0 10px' }}
+                  value={exportSubId}
+                  onChange={(e) => setExportSubId(e.target.value)}
+                >
+                  {(exportSubMode === 'soft' ? exportTextSubs : exportAllSubs).map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.label} ({s.format})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
           <div className="k-menu-list">
             <button
               type="button"
               className="k-menu-item"
               onClick={async () => {
-                const subId = targetMedia?.subtitles?.[0]?.id;
-                await submitExportTask(work.id, '1080p_5m', 'soft', subId, work.kind === 'series' ? targetEp?.id : undefined);
+                const subPool = exportSubMode === 'soft' ? exportTextSubs : exportAllSubs;
+                const resolvedSubId =
+                  exportSubMode === 'none'
+                    ? undefined
+                    : subPool.find((s) => s.id === exportSubId)?.id ?? subPool[0]?.id;
+                const mode = exportSubMode !== 'none' && !resolvedSubId ? 'none' : exportSubMode;
+                await submitExportTask(
+                  work.id,
+                  '1080p_5m',
+                  mode,
+                  resolvedSubId,
+                  work.kind === 'series' ? targetEp?.id : undefined,
+                  exportAudioId || undefined,
+                );
                 setExportOpen(false);
               }}
             >
               <div>
-                <div style={{ fontWeight: 600 }}>1080p · 5 Mbps (软字幕)</div>
-                <div style={{ fontSize: 11.5, color: 'var(--k-success)' }}>公网 L1 零转码可复用</div>
+                <div style={{ fontWeight: 600 }}>1080p · 5 Mbps</div>
+                <div style={{ fontSize: 11.5, color: exportSubMode === 'burn' ? 'var(--k-text-3)' : 'var(--k-success)' }}>
+                  {exportSubMode === 'burn' ? '含硬烧字幕（仅离线下载）' : '公网 L1 零转码可复用'}
+                </div>
               </div>
               <span style={{ fontSize: 12, color: 'var(--k-text-3)' }}>提交</span>
             </button>
@@ -1001,14 +1099,28 @@ export function WorkDetailView({ workId }: { workId?: string }) {
               type="button"
               className="k-menu-item"
               onClick={async () => {
-                const subId = targetMedia?.subtitles?.[0]?.id;
-                await submitExportTask(work.id, '720p_2.5m', 'soft', subId, work.kind === 'series' ? targetEp?.id : undefined);
+                const subPool = exportSubMode === 'soft' ? exportTextSubs : exportAllSubs;
+                const resolvedSubId =
+                  exportSubMode === 'none'
+                    ? undefined
+                    : subPool.find((s) => s.id === exportSubId)?.id ?? subPool[0]?.id;
+                const mode = exportSubMode !== 'none' && !resolvedSubId ? 'none' : exportSubMode;
+                await submitExportTask(
+                  work.id,
+                  '720p_2.5m',
+                  mode,
+                  resolvedSubId,
+                  work.kind === 'series' ? targetEp?.id : undefined,
+                  exportAudioId || undefined,
+                );
                 setExportOpen(false);
               }}
             >
               <div>
                 <div style={{ fontWeight: 600 }}>720p · 2.5 Mbps (手机离线)</div>
-                <div style={{ fontSize: 11.5, color: 'var(--k-success)' }}>公网 L1 零转码可复用</div>
+                <div style={{ fontSize: 11.5, color: exportSubMode === 'burn' ? 'var(--k-text-3)' : 'var(--k-success)' }}>
+                  {exportSubMode === 'burn' ? '含硬烧字幕（仅离线下载）' : '公网 L1 零转码可复用'}
+                </div>
               </div>
               <span style={{ fontSize: 12, color: 'var(--k-text-3)' }}>提交</span>
             </button>

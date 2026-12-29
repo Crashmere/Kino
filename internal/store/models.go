@@ -213,6 +213,7 @@ type MediaInfoDTO struct {
 	PlayTier            string          `json:"playTier"`
 	HasZhSub            bool            `json:"hasZhSub"`
 	HasSprite           bool            `json:"hasSprite"`
+	Normalized          bool            `json:"normalized"`
 	PrepStatus          string          `json:"prepStatus"`
 	PrepError           string          `json:"prepError,omitempty"`
 	ReusableExportLabel string          `json:"reusableExportLabel,omitempty"`
@@ -473,7 +474,9 @@ type SystemTelemetryDTO struct {
 	BgGPUSlotsMax    int         `json:"bgGpuSlotsMax"`
 	CurioEnabled     bool        `json:"curioEnabled"`
 	YuyanEnabled     bool        `json:"yuyanEnabled"`
-	FontCount        int         `json:"fontCount"`
+	FontCount            int         `json:"fontCount"`
+	NormalizedMediaCount int         `json:"normalizedMediaCount"`
+	TotalMediaCount      int         `json:"totalMediaCount"`
 	LastAuditAt      string      `json:"lastAuditAt,omitempty"`
 	LastAuditSummary string      `json:"lastAuditSummary,omitempty"`
 	Dirs             DirUsageDTO `json:"dirs"`

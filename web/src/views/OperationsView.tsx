@@ -7,6 +7,7 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -68,6 +69,7 @@ export function OperationsView() {
   // Live SHA-256 audit
   const [auditJob, setAuditJob] = useState<BackgroundJob | null>(null);
   const [auditOpen, setAuditOpen] = useState(false);
+  const [normalizingReq, setNormalizingReq] = useState(false);
 
   // Inline 2-step armed Trash Empty confirmation
   const [emptyArmed, setEmptyArmed] = useState(false);
@@ -224,6 +226,19 @@ export function OperationsView() {
     [jobs],
   );
 
+  const activePrepJobs = useMemo(
+    () => jobs.filter((j) => j.kind === 'preprocess' && (j.status === 'running' || j.status === 'queued')),
+    [jobs],
+  );
+  const runningPrepJob = useMemo(
+    () => activePrepJobs.find((j) => j.status === 'running') ?? null,
+    [activePrepJobs],
+  );
+  const queuedPrepCount = useMemo(
+    () => activePrepJobs.filter((j) => j.status === 'queued').length,
+    [activePrepJobs],
+  );
+
   const activeImportJobs = useMemo(
     () => jobs.filter((j) => j.kind === 'local_import').slice(0, 5),
     [jobs],
@@ -311,6 +326,25 @@ export function OperationsView() {
       notify(e instanceof Error ? e.message : '字体上传失败');
     } finally {
       if (fontInputRef.current) fontInputRef.current.value = '';
+    }
+  };
+
+  const triggerNormalizeLibrary = async () => {
+    setNormalizingReq(true);
+    try {
+      const res = await kinoApi.normalizeLibrary();
+      await refreshOps();
+      if (res.enqueued > 0) {
+        notify(`已将 ${res.enqueued} 项未规范化媒体加入后台 MP4 转码队列（已规范化 ${res.alreadyNormalized} 项）`);
+      } else if (res.skippedActive > 0) {
+        notify(`已有 ${res.skippedActive} 项规范化任务正在排队或执行中`);
+      } else {
+        notify(`全库 ${res.alreadyNormalized} 项媒体均已是通用 MP4 标准格式`);
+      }
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '触发全库规范化失败');
+    } finally {
+      setNormalizingReq(false);
     }
   };
 
@@ -612,7 +646,7 @@ export function OperationsView() {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="video/*,.mkv,.mp4,.mov,.webm,.m4v,.ts,.m2ts"
+                    accept="video/*,.mkv,.mp4,.mov,.webm,.m4v,.ts,.m2ts,.avi,.flv,.wmv,.mpg,.mpeg"
                     style={{ display: 'none' }}
                     onChange={(e) => void handleSelectRemoteFiles(e.target.files)}
                   />
@@ -665,10 +699,10 @@ export function OperationsView() {
             <div>
               <div style={{ fontSize: 14, fontWeight: 600 }}>全局外挂字体库 · data/catalog/fonts/</div>
               <div style={{ fontSize: 12.5, color: 'var(--k-text-3)', marginTop: 3 }}>
-                已归档 <strong style={{ color: '#fff' }}>{fonts.length}</strong> 套字体文件，供浏览器端 libass ASS 渲染共享与中文回退
+                已归档 <strong style={{ color: '#fff' }}>{fonts.length}</strong> 套字体文件，供浏览器端 libass ASS 渲染共享与中文回退（推荐 .ttf / .otf / .ttc）
               </div>
             </div>
-            <input ref={fontInputRef} type="file" multiple accept=".ttf,.otf,.ttc,.woff2" style={{ display: 'none' }} onChange={(e) => void handleUploadFonts(e.target.files)} />
+            <input ref={fontInputRef} type="file" multiple accept=".ttf,.otf,.ttc,.woff,.woff2" style={{ display: 'none' }} onChange={(e) => void handleUploadFonts(e.target.files)} />
             <button type="button" className="k-btn-glass motion-press" onClick={() => fontInputRef.current?.click()}>
               上传字体包
             </button>
@@ -678,6 +712,81 @@ export function OperationsView() {
 
       {tab === 'tasks' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+          <div style={{ padding: 20, borderRadius: 'var(--k-radius-lg)', background: 'var(--k-surface)', display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+              <div>
+                <h2 style={{ fontSize: 15, fontWeight: 600 }}>全库统一通用 MP4 规范化</h2>
+                <p style={{ fontSize: 12.5, color: 'var(--k-text-3)', marginTop: 3 }}>
+                  保留原分辨率（含 4K）转码为 MP4 (H.264 8-bit SDR + AAC 2.0 + faststart)，外挂归档文字字幕与图形字幕 OCR，局域网 100% L1 零转码直出
+                </p>
+              </div>
+              <button
+                type="button"
+                className="k-btn-ivory motion-press"
+                disabled={
+                  normalizingReq ||
+                  ((telemetry?.totalMediaCount ?? 0) > 0 &&
+                    (telemetry?.normalizedMediaCount ?? 0) >= (telemetry?.totalMediaCount ?? 0) &&
+                    activePrepJobs.length === 0 &&
+                    failedPrepJobs.length === 0)
+                }
+                onClick={() => void triggerNormalizeLibrary()}
+              >
+                <Sparkles size={14} />
+                {(telemetry?.totalMediaCount ?? 0) > 0 &&
+                (telemetry?.normalizedMediaCount ?? 0) >= (telemetry?.totalMediaCount ?? 0) &&
+                activePrepJobs.length === 0
+                  ? '全库已规范化'
+                  : activePrepJobs.length > 0
+                    ? `规范化进行中 (${activePrepJobs.length})`
+                    : '一键规范化未转码媒体'}
+              </button>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
+                <span style={{ color: 'var(--k-text-2)' }}>
+                  已完成 <strong style={{ color: '#fff' }}>{telemetry?.normalizedMediaCount ?? 0}</strong> /{' '}
+                  <strong style={{ color: '#fff' }}>{telemetry?.totalMediaCount ?? 0}</strong> 个媒体文件
+                  {queuedPrepCount > 0 ? ` · 队列等待 ${queuedPrepCount} 项` : ''}
+                </span>
+                <span className="k-mono" style={{ color: 'var(--k-success)' }}>
+                  {(telemetry?.totalMediaCount ?? 0) > 0
+                    ? `${Math.round(((telemetry?.normalizedMediaCount ?? 0) / (telemetry?.totalMediaCount ?? 1)) * 100)}%`
+                    : '0%'}
+                </span>
+              </div>
+              <div style={{ height: 6, borderRadius: 99, background: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}>
+                <div
+                  style={{
+                    width: `${
+                      (telemetry?.totalMediaCount ?? 0) > 0
+                        ? Math.min(100, Math.round(((telemetry?.normalizedMediaCount ?? 0) / (telemetry?.totalMediaCount ?? 1)) * 100))
+                        : 0
+                    }%`,
+                    height: '100%',
+                    background: 'var(--k-success)',
+                    transition: 'width 300ms ease',
+                  }}
+                />
+              </div>
+            </div>
+            {runningPrepJob && (
+              <div style={{ padding: 14, borderRadius: 12, background: 'var(--k-surface-2)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: 12.5 }}>
+                  <span className="k-truncate">
+                    当前处理 <strong style={{ color: '#fff' }}>{runningPrepJob.targetId}</strong> · {runningPrepJob.stageText || '执行中…'}
+                  </span>
+                  <span className="k-mono" style={{ color: 'var(--k-gold)', flexShrink: 0 }}>
+                    {runningPrepJob.progressPct}%
+                  </span>
+                </div>
+                <div style={{ height: 5, borderRadius: 99, background: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}>
+                  <div style={{ width: `${runningPrepJob.progressPct}%`, height: '100%', background: 'var(--k-gold)', transition: 'width 300ms ease' }} />
+                </div>
+              </div>
+            )}
+          </div>
+
           <div style={{ padding: 20, borderRadius: 'var(--k-radius-lg)', background: 'var(--k-surface)', display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
               <h2 style={{ fontSize: 15, fontWeight: 600 }}>RTX 3070 后台离线导出队列</h2>

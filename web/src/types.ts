@@ -74,6 +74,7 @@ export interface MediaInfo {
   hasSprite: boolean;
   prepStatus: 'pending' | 'running' | 'ready' | 'failed';
   prepError?: string;
+  normalized?: boolean;
   reusableExportLabel?: string;
 }
 
@@ -345,6 +346,8 @@ export interface SystemTelemetry {
   gateway: string;
   mediaWorkCount: number;
   archiveWorkCount: number;
+  normalizedMediaCount?: number;
+  totalMediaCount?: number;
   trashCount: number;
   liveGpuSlotsUsed: number;
   liveGpuSlotsMax: number;

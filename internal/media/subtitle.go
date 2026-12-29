@@ -14,6 +14,7 @@ import (
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/korean"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 	encunicode "golang.org/x/text/encoding/unicode"
@@ -170,6 +171,9 @@ func NormalizeToUTF8(raw []byte) ([]byte, string, error) {
 		{"GB18030", simplifiedchinese.GB18030, 2},
 		{"Big5", traditionalchinese.Big5, 1},
 		{"Shift_JIS", japanese.ShiftJIS, 0},
+		{"EUC-JP", japanese.EUCJP, -1},
+		{"EUC-KR", korean.EUCKR, 0},
+		{"Windows-1251", charmap.Windows1251, -2},
 		{"Windows-1252", charmap.Windows1252, -2},
 	}
 
@@ -231,6 +235,10 @@ func scoreDecodedSubtitle(s string) int {
 			score += 3
 		case unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
 			score += 5
+		case unicode.Is(unicode.Hangul, r):
+			score += 6
+		case unicode.Is(unicode.Cyrillic, r):
+			score += 4
 		case r >= 32 && r < 127 || r == '\n' || r == '\t':
 			score += 1
 		}

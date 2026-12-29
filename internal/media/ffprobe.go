@@ -3,8 +3,10 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,21 +51,30 @@ type ProbeChapter struct {
 }
 
 type ProbeResult struct {
-	Container    string
-	DurationMs   int64
-	BitrateBps   int64
-	Width        int
-	Height       int
-	VideoCodec   string
-	VideoProfile string
-	BitDepth     int
-	HDRType      string // sdr | hdr10 | hlg | dv
-	FPSNum       int
-	FPSDen       int
-	AudioTracks  []ProbeAudio
-	Subtitles    []ProbeSubtitle
-	Fonts        []ProbeFont
-	Chapters     []ProbeChapter
+	Container            string
+	DurationMs           int64
+	BitrateBps           int64
+	Width                int
+	Height               int
+	VideoCodec           string
+	VideoProfile         string
+	PixFmt               string
+	CodecTag             string
+	BitDepth             int
+	HDRType              string // sdr | hdr10 | hlg | dv
+	DVProfile            int
+	FPSNum               int
+	FPSDen               int
+	SARNum               int
+	SARDen               int
+	Rotation             int
+	MainVideoStreamIndex int
+	VideoStreamCount     int
+	FastStart            bool
+	AudioTracks          []ProbeAudio
+	Subtitles            []ProbeSubtitle
+	Fonts                []ProbeFont
+	Chapters             []ProbeChapter
 }
 
 type ffprobeJSON struct {
@@ -73,28 +84,33 @@ type ffprobeJSON struct {
 		BitRate    string `json:"bit_rate"`
 	} `json:"format"`
 	Streams []struct {
-		Index          int               `json:"index"`
-		CodecType      string            `json:"codec_type"`
-		CodecName      string            `json:"codec_name"`
-		Profile        string            `json:"profile"`
-		Width          int               `json:"width"`
-		Height         int               `json:"height"`
-		PixFmt         string            `json:"pix_fmt"`
-		BitsPerRaw     string            `json:"bits_per_raw_sample"`
-		ColorTransfer  string            `json:"color_transfer"`
-		ColorPrimaries string            `json:"color_primaries"`
-		AvgFrameRate   string            `json:"avg_frame_rate"`
-		RFrameRate     string            `json:"r_frame_rate"`
-		BitRate        string            `json:"bit_rate"`
-		Channels       int               `json:"channels"`
-		ChannelLayout  string            `json:"channel_layout"`
-		Tags           map[string]string `json:"tags"`
-		Disposition    struct {
-			Default int `json:"default"`
-			Forced  int `json:"forced"`
+		Index             int               `json:"index"`
+		CodecType         string            `json:"codec_type"`
+		CodecName         string            `json:"codec_name"`
+		CodecTagString    string            `json:"codec_tag_string"`
+		Profile           string            `json:"profile"`
+		Width             int               `json:"width"`
+		Height            int               `json:"height"`
+		SampleAspectRatio string            `json:"sample_aspect_ratio"`
+		PixFmt            string            `json:"pix_fmt"`
+		BitsPerRaw        string            `json:"bits_per_raw_sample"`
+		ColorTransfer     string            `json:"color_transfer"`
+		ColorPrimaries    string            `json:"color_primaries"`
+		AvgFrameRate      string            `json:"avg_frame_rate"`
+		RFrameRate        string            `json:"r_frame_rate"`
+		BitRate           string            `json:"bit_rate"`
+		Channels          int               `json:"channels"`
+		ChannelLayout     string            `json:"channel_layout"`
+		Tags              map[string]string `json:"tags"`
+		Disposition       struct {
+			Default     int `json:"default"`
+			Forced      int `json:"forced"`
+			AttachedPic int `json:"attached_pic"`
 		} `json:"disposition"`
 		SideDataList []struct {
 			SideDataType string `json:"side_data_type"`
+			Rotation     int    `json:"rotation"`
+			DVProfile    int    `json:"dv_profile"`
 		} `json:"side_data_list"`
 	} `json:"streams"`
 	Chapters []struct {
@@ -103,6 +119,51 @@ type ffprobeJSON struct {
 		EndTime   string            `json:"end_time"`
 		Tags      map[string]string `json:"tags"`
 	} `json:"chapters"`
+}
+
+// CheckMP4FastStart inspects top-level ISO BMFF atoms to verify whether moov appears before mdat.
+func CheckMP4FastStart(absPath string) bool {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	fileSize := fi.Size()
+	var offset int64
+	var hdr [16]byte
+	for steps := 0; steps < 64 && offset+8 <= fileSize; steps++ {
+		if _, err := f.ReadAt(hdr[:8], offset); err != nil && err != io.EOF {
+			return false
+		}
+		boxSize := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		boxType := string(hdr[4:8])
+		if boxType == "moov" {
+			return true
+		}
+		if boxType == "mdat" {
+			return false
+		}
+		if boxSize == 1 {
+			if offset+16 > fileSize {
+				return false
+			}
+			if _, err := f.ReadAt(hdr[8:16], offset+8); err != nil {
+				return false
+			}
+			boxSize = int64(binary.BigEndian.Uint64(hdr[8:16]))
+		} else if boxSize == 0 {
+			return false
+		}
+		if boxSize < 8 {
+			return false
+		}
+		offset += boxSize
+	}
+	return false
 }
 
 func ProbeMedia(ctx context.Context, absPath string) (*ProbeResult, error) {
@@ -126,10 +187,13 @@ func ProbeMedia(ctx context.Context, absPath string) (*ProbeResult, error) {
 	}
 
 	res := &ProbeResult{
-		Container: raw.Format.FormatName,
-		BitDepth:  8,
-		HDRType:   "sdr",
-		FPSDen:    1,
+		Container:            raw.Format.FormatName,
+		BitDepth:             8,
+		HDRType:              "sdr",
+		FPSDen:               1,
+		SARNum:               1,
+		SARDen:               1,
+		MainVideoStreamIndex: -1,
 	}
 	if d, err := strconv.ParseFloat(raw.Format.Duration, 64); err == nil && d > 0 {
 		res.DurationMs = int64(d * 1000)
@@ -137,22 +201,40 @@ func ProbeMedia(ctx context.Context, absPath string) (*ProbeResult, error) {
 	if br, err := strconv.ParseInt(raw.Format.BitRate, 10, 64); err == nil {
 		res.BitrateBps = br
 	}
+	if strings.Contains(strings.ToLower(res.Container), "mp4") && !strings.Contains(strings.ToLower(res.Container), "matroska") {
+		res.FastStart = CheckMP4FastStart(absPath)
+	}
 
 	videoFound := false
 	for _, st := range raw.Streams {
 		switch st.CodecType {
 		case "video":
-			if videoFound || st.CodecName == "mjpeg" || st.CodecName == "png" {
+			res.VideoStreamCount++
+			if videoFound || st.Disposition.AttachedPic == 1 || st.CodecName == "mjpeg" || st.CodecName == "png" || st.CodecName == "bmp" || st.CodecName == "webp" {
 				continue
 			}
 			videoFound = true
+			res.MainVideoStreamIndex = st.Index
 			res.Width = st.Width
 			res.Height = st.Height
 			res.VideoCodec = st.CodecName
 			res.VideoProfile = st.Profile
+			res.PixFmt = st.PixFmt
+			res.CodecTag = st.CodecTagString
 			res.BitDepth = parseBitDepth(st.BitsPerRaw, st.PixFmt)
-			res.HDRType = detectHDR(st.ColorTransfer, st.ColorPrimaries, st.SideDataList)
+			res.HDRType, res.DVProfile = detectHDR(st.ColorTransfer, st.ColorPrimaries, st.SideDataList)
 			res.FPSNum, res.FPSDen = parseFraction(st.AvgFrameRate, st.RFrameRate)
+			res.SARNum, res.SARDen = parseSAR(st.SampleAspectRatio)
+			for _, sd := range st.SideDataList {
+				if sd.Rotation != 0 {
+					res.Rotation = sd.Rotation
+				}
+			}
+			if rotStr := tagFold(st.Tags, "rotate"); rotStr != "" {
+				if rot, err := strconv.Atoi(rotStr); err == nil && rot != 0 {
+					res.Rotation = rot
+				}
+			}
 
 		case "audio":
 			lang := tagFold(st.Tags, "language")
@@ -242,23 +324,37 @@ func parseBitDepth(rawBits, pixFmt string) int {
 	return 8
 }
 
+func parseSAR(raw string) (int, int) {
+	parts := strings.Split(strings.TrimSpace(raw), ":")
+	if len(parts) == 2 {
+		n, err1 := strconv.Atoi(parts[0])
+		d, err2 := strconv.Atoi(parts[1])
+		if err1 == nil && err2 == nil && n > 0 && d > 0 {
+			return n, d
+		}
+	}
+	return 1, 1
+}
+
 func detectHDR(transfer, primaries string, sideData []struct {
 	SideDataType string `json:"side_data_type"`
-}) string {
+	Rotation     int    `json:"rotation"`
+	DVProfile    int    `json:"dv_profile"`
+}) (string, int) {
 	for _, sd := range sideData {
 		low := strings.ToLower(sd.SideDataType)
 		if strings.Contains(low, "dovi") || strings.Contains(low, "dolby vision") {
-			return "dv"
+			return "dv", sd.DVProfile
 		}
 	}
 	tr := strings.ToLower(strings.TrimSpace(transfer))
 	if tr == "smpte2084" {
-		return "hdr10"
+		return "hdr10", 0
 	}
 	if tr == "arib-std-b67" {
-		return "hlg"
+		return "hlg", 0
 	}
-	return "sdr"
+	return "sdr", 0
 }
 
 func parseFraction(primary, fallback string) (int, int) {
@@ -335,7 +431,7 @@ func ExtractEmbeddedSubtitle(ctx context.Context, mediaPath string, streamIndex 
 	}
 	tmp := outPath + ".raw"
 	cmd := exec.CommandContext(ctx, "ffmpeg",
-		"-y", "-v", "error",
+		"-nostdin", "-y", "-v", "error",
 		"-i", mediaPath,
 		"-map", fmt.Sprintf("0:%d", streamIndex),
 		"-c:s", codec,
@@ -358,6 +454,36 @@ func ExtractEmbeddedSubtitle(ctx context.Context, mediaPath string, streamIndex 
 	return enc, os.WriteFile(outPath, norm, 0o644)
 }
 
+// ExtractGraphicSubtitleBackup losslessly archives a PGS (.sup) or VOBSUB (.mks) subtitle stream before normalization.
+func ExtractGraphicSubtitleBackup(ctx context.Context, mediaPath string, streamIndex int, format, outPath string) error {
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return err
+	}
+	muxFmt := "sup"
+	if strings.EqualFold(format, "VOBSUB") {
+		muxFmt = "matroska"
+	}
+	tmp := outPath + ".tmp"
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-nostdin", "-y", "-v", "error",
+		"-i", mediaPath,
+		"-map", fmt.Sprintf("0:%d", streamIndex),
+		"-c:s", "copy",
+		"-f", muxFmt,
+		tmp,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("backup %s stream %d: %s (%w)", format, streamIndex, strings.TrimSpace(string(out)), err)
+	}
+	info, err := os.Stat(tmp)
+	if err != nil || info.Size() == 0 {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("empty graphic subtitle backup for stream %d", streamIndex)
+	}
+	return os.Rename(tmp, outPath)
+}
+
 // ExtractEmbeddedFonts extracts MKV font attachments to outDir using ffmpeg -dump_attachment.
 func ExtractEmbeddedFonts(ctx context.Context, mediaPath, outDir string, fonts []ProbeFont) ([]string, error) {
 	if len(fonts) == 0 {
@@ -374,7 +500,7 @@ func ExtractEmbeddedFonts(ctx context.Context, mediaPath, outDir string, fonts [
 		}
 		dst := filepath.Join(outDir, safe)
 		cmd := exec.CommandContext(ctx, "ffmpeg",
-			"-y", "-v", "error",
+			"-nostdin", "-y", "-v", "error",
 			fmt.Sprintf("-dump_attachment:%d", f.StreamIndex), dst,
 			"-i", mediaPath,
 		)

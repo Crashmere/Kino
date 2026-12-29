@@ -29,7 +29,6 @@ type ExportParams struct {
 // RunOfflineExport transcodes a lightweight +faststart MP4 on RTX 3070 (with CPU fallback)
 // using background GPU slot that yields to live playback.
 func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, gpu *GPUManager, jobID string, p ExportParams) (retErr error) {
-	// Ensure export_artifacts never remains permanently stuck in 'encoding' on any error or cancellation.
 	defer func() {
 		if retErr != nil {
 			finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -68,7 +67,6 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 		return fmt.Errorf("MP4 软字幕不支持图形字幕 (%s)，请改用硬烧字幕或选择文本字幕", subRec.Format)
 	}
 
-	// Stage flat fontsdir for libass when burning text subtitles
 	var flatFonts string
 	if p.SubMode == "burn" && subRec != nil && !isBitmapSub && subRec.AbsPath != "" {
 		var cleanupFonts func()
@@ -76,7 +74,6 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 		defer cleanupFonts()
 	}
 
-	// If burning text subtitle with non-zero offsetMs, write a shifted temp VTT so offset is honored
 	burnSubPath := ""
 	burnSubFormat := ""
 	if p.SubMode == "burn" && subRec != nil && !isBitmapSub && subRec.AbsPath != "" {
@@ -96,10 +93,24 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 		}
 	}
 
-	encode := func(useGPU bool, hdrFallback bool) error {
-		args := []string{"-y", "-v", "error", "-progress", "pipe:1", "-nostats"}
-		if useGPU && rec.HDRType == "sdr" && p.SubMode != "burn" {
-			args = append(args, "-hwaccel", "cuda")
+	isHDR := rec.HDRType != "" && rec.HDRType != "sdr"
+	fps := mediaFPS(rec)
+	capFPS := fps > 60.5
+	canCUDADecode := !(strings.ToLower(rec.VideoCodec) == "h264" && rec.BitDepth > 8)
+
+	encode := func(useGPU bool, useOpenCL bool, hdrFallback bool) error {
+		args := []string{"-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-threads", "4", "-filter_threads", "2"}
+		pureCUDASDR := useGPU && !isHDR && canCUDADecode && p.SubMode != "burn"
+
+		if useGPU && useOpenCL && isHDR && p.SubMode != "burn" {
+			args = append(args, "-init_hw_device", "opencl=ocl", "-filter_hw_device", "ocl")
+		}
+		if useGPU && canCUDADecode && p.SubMode != "burn" {
+			if pureCUDASDR || (useOpenCL && isHDR && p.TargetHeight > 0) {
+				args = append(args, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
+			} else {
+				args = append(args, "-hwaccel", "cuda")
+			}
 		}
 		args = append(args, "-i", rec.AbsPath)
 
@@ -117,45 +128,97 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 			audioMap = fmt.Sprintf("0:%d", p.AudioStream)
 		}
 
-		var filters []string
-		if rec.HDRType != "" && rec.HDRType != "sdr" {
-			filters = append(filters, HDRToneMapFilter(rec.HDRType, hdrFallback))
-		}
-		if p.TargetHeight > 0 {
-			filters = append(filters, fmt.Sprintf("scale=-2:min(ih\\,%d)", p.TargetHeight))
-		}
-
-		if p.SubMode == "burn" && isBitmapSub && subRec.StreamIndex >= 0 {
-			// Scale bitmap subtitle to match base video dimensions before overlay
-			baseChain := "[0:v:0]"
-			if len(filters) > 0 {
-				baseChain += strings.Join(filters, ",") + "[base];"
-			} else {
-				baseChain += "copy[base];"
+		if pureCUDASDR {
+			var chain []string
+			if capFPS {
+				chain = append(chain, "fps=60")
 			}
-			fc := fmt.Sprintf("%s[0:%d][base]scale2ref[sub][base2];[base2][sub]overlay=eof_action=pass,format=yuv420p[vout]", baseChain, subRec.StreamIndex)
-			args = append(args, "-filter_complex", fc, "-map", "[vout]", "-map", audioMap)
-		} else {
-			if p.SubMode == "burn" && burnSubPath != "" {
-				esc := escapeFFmpegFilterPath(burnSubPath)
-				fOpt := ""
-				if flatFonts != "" {
-					fOpt = ":fontsdir=" + escapeFFmpegFilterPath(flatFonts)
-				}
-				if burnSubFormat == "ASS" || burnSubFormat == "SSA" {
-					filters = append(filters, fmt.Sprintf("ass=filename=%s%s", esc, fOpt))
-				} else {
-					filters = append(filters, fmt.Sprintf("subtitles=filename=%s%s", esc, fOpt))
-				}
+			if p.TargetHeight > 0 {
+				chain = append(chain, fmt.Sprintf("scale_cuda=-2:min(ih\\,%d):format=nv12:reset_sar=1", p.TargetHeight))
+			} else {
+				chain = append(chain, "scale_cuda=w=trunc(iw/2)*2:h=trunc(ih/2)*2:format=nv12:reset_sar=1")
 			}
 			args = append(args, "-map", "0:v:0", "-map", audioMap)
 			if softSubInputIdx >= 0 {
 				args = append(args, "-map", fmt.Sprintf("%d:0", softSubInputIdx), "-c:s", "mov_text")
 			}
-			if len(filters) > 0 {
-				args = append(args, "-vf", strings.Join(filters, ","))
+			args = append(args, "-vf", strings.Join(chain, ","))
+		} else if useGPU && useOpenCL && isHDR && p.SubMode != "burn" {
+			var chain []string
+			if capFPS {
+				chain = append(chain, "fps=60")
 			}
-			args = append(args, "-pix_fmt", "yuv420p")
+			if p.TargetHeight > 0 {
+				chain = append(chain,
+					fmt.Sprintf("scale_cuda=-2:min(ih\\,%d):format=p010le", p.TargetHeight),
+					"hwdownload", "format=p010le", "hwupload",
+					"tonemap_opencl=tonemap=hable:param=1.0:desat=0:t=bt709:m=bt709:p=bt709:format=nv12",
+					"hwdownload", "format=nv12",
+				)
+			} else {
+				chain = append(chain,
+					"format=p010le", "hwupload",
+					"tonemap_opencl=tonemap=hable:param=1.0:desat=0:t=bt709:m=bt709:p=bt709:format=nv12",
+					"hwdownload", "format=nv12",
+				)
+			}
+			args = append(args, "-map", "0:v:0", "-map", audioMap)
+			if softSubInputIdx >= 0 {
+				args = append(args, "-map", fmt.Sprintf("%d:0", softSubInputIdx), "-c:s", "mov_text")
+			}
+			args = append(args, "-vf", strings.Join(chain, ","))
+		} else {
+			var filters []string
+			if capFPS {
+				filters = append(filters, "fps=60")
+			}
+			// Always scale BEFORE CPU HDR tonemapping (4x faster on 4K -> 1080p)
+			if p.TargetHeight > 0 {
+				filters = append(filters, fmt.Sprintf("scale=-2:min(ih\\,%d)", p.TargetHeight))
+			}
+			if isHDR {
+				filters = append(filters, HDRToneMapFilter(rec.HDRType, hdrFallback))
+			}
+
+			if p.SubMode == "burn" && isBitmapSub && subRec.StreamIndex >= 0 {
+				baseChain := "[0:v:0]"
+				if len(filters) > 0 {
+					baseChain += strings.Join(filters, ",") + "[base];"
+				} else {
+					baseChain += "copy[base];"
+				}
+				outFmt := "yuv420p"
+				if useGPU {
+					outFmt = "nv12"
+				}
+				fc := fmt.Sprintf("%s[0:%d][base]scale2ref[sub][base2];[base2][sub]overlay=eof_action=pass,format=%s[vout]", baseChain, subRec.StreamIndex, outFmt)
+				args = append(args, "-filter_complex", fc, "-map", "[vout]", "-map", audioMap)
+			} else {
+				if p.SubMode == "burn" && burnSubPath != "" {
+					esc := escapeFFmpegFilterPath(burnSubPath)
+					fOpt := ""
+					if flatFonts != "" {
+						fOpt = ":fontsdir=" + escapeFFmpegFilterPath(flatFonts)
+					}
+					if burnSubFormat == "ASS" || burnSubFormat == "SSA" {
+						filters = append(filters, fmt.Sprintf("ass=filename=%s%s", esc, fOpt))
+					} else {
+						filters = append(filters, fmt.Sprintf("subtitles=filename=%s%s", esc, fOpt))
+					}
+				}
+				args = append(args, "-map", "0:v:0", "-map", audioMap)
+				if softSubInputIdx >= 0 {
+					args = append(args, "-map", fmt.Sprintf("%d:0", softSubInputIdx), "-c:s", "mov_text")
+				}
+				if len(filters) > 0 {
+					args = append(args, "-vf", strings.Join(filters, ","))
+				}
+				if useGPU {
+					args = append(args, "-pix_fmt", "nv12")
+				} else {
+					args = append(args, "-pix_fmt", "yuv420p")
+				}
+			}
 		}
 
 		kbps := p.TargetKbps
@@ -165,6 +228,7 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 		if useGPU {
 			args = append(args,
 				"-c:v", "h264_nvenc",
+				"-profile:v", "high",
 				"-preset", "p5",
 				"-rc", "vbr",
 				"-b:v", fmt.Sprintf("%dk", kbps),
@@ -174,6 +238,7 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 		} else {
 			args = append(args,
 				"-c:v", "libx264",
+				"-profile:v", "high",
 				"-preset", "fast",
 				"-b:v", fmt.Sprintf("%dk", kbps),
 				"-maxrate", fmt.Sprintf("%dk", int(float64(kbps)*1.25)),
@@ -235,15 +300,22 @@ func RunOfflineExport(ctx context.Context, cfg config.Config, st *store.Store, g
 	}
 
 	st.UpdateJobProgress(ctx, jobID, 2, "RTX 3070 开始压制")
-	err = encode(true, false)
-	if err != nil && rec.HDRType != "" && rec.HDRType != "sdr" {
-		err = encode(true, true)
+	if isHDR && p.SubMode != "burn" {
+		err = encode(true, true, false)
+	} else {
+		err = encode(true, false, false)
+	}
+	if err != nil && isHDR {
+		err = encode(true, false, false)
+		if err != nil {
+			err = encode(true, false, true)
+		}
 	}
 	if err != nil {
 		st.UpdateJobProgress(ctx, jobID, 5, "NVENC 不支持当前规格，自动切入 CPU 回退")
-		err = encode(false, false)
-		if err != nil && rec.HDRType != "" && rec.HDRType != "sdr" {
-			err = encode(false, true)
+		err = encode(false, false, false)
+		if err != nil && isHDR {
+			err = encode(false, false, true)
 		}
 		if err != nil {
 			return err

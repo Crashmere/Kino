@@ -327,22 +327,23 @@ type MediaRecord struct {
 	SpecLabel    string
 	HasSprite    bool
 	SpriteVTT    string
+	Normalized   bool
 }
 
 func (s *Store) GetMediaRecord(ctx context.Context, mediaID string) (*MediaRecord, error) {
 	var r MediaRecord
-	var hasSpr int
+	var hasSpr, normInt int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT m.id, m.work_id, COALESCE(m.episode_id,''), m.rel_path, m.orig_filename, m.container, m.size_bytes, m.sha256,
 		       m.duration_ms, m.width, m.height, m.video_codec, m.bit_depth, m.hdr_type, m.fps_num, m.fps_den, m.bitrate_bps,
-		       m.spec_label, m.has_sprite, m.sprite_vtt_path
+		       m.spec_label, m.has_sprite, m.sprite_vtt_path, m.normalized
 		FROM media_files m
 		JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
 		LEFT JOIN episodes e ON e.id = m.episode_id
 		WHERE m.id=? AND m.status='active' AND (m.episode_id IS NULL OR e.deleted_at IS NULL)`, mediaID,
 	).Scan(&r.ID, &r.WorkID, &r.EpisodeID, &r.RelPath, &r.OrigFilename, &r.Container, &r.SizeBytes, &r.SHA256,
 		&r.DurationMs, &r.Width, &r.Height, &r.VideoCodec, &r.BitDepth, &r.HDRType, &r.FPSNum, &r.FPSDen,
-		&r.BitrateBps, &r.SpecLabel, &hasSpr, &r.SpriteVTT)
+		&r.BitrateBps, &r.SpecLabel, &hasSpr, &r.SpriteVTT, &normInt)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound("媒体原件不存在")
 	}
@@ -350,6 +351,7 @@ func (s *Store) GetMediaRecord(ctx context.Context, mediaID string) (*MediaRecor
 		return nil, err
 	}
 	r.HasSprite = hasSpr == 1
+	r.Normalized = normInt == 1
 	r.AbsPath = filepath.Join(s.cfg.MediaDir(), filepath.FromSlash(r.RelPath))
 	return &r, nil
 }
@@ -604,4 +606,146 @@ func (s *Store) LookupWork(ctx context.Context, tmdb, imdb, douban, bangumi, sha
 		return nil, nil
 	}
 	return s.GetWorkDetail(ctx, id)
+}
+
+
+type NormalizedAudioInput struct {
+	StreamIndex   int
+	Codec         string
+	Language      string
+	Title         string
+	Channels      int
+	ChannelLayout string
+	BitrateBps    int64
+	IsDefault     bool
+}
+
+type NormalizedChapterInput struct {
+	Index   int
+	Title   string
+	StartMs int64
+	EndMs   int64
+	Kind    string
+}
+
+type NormalizedMediaUpdate struct {
+	MediaID      string
+	WorkID       string
+	EpisodeID    string
+	RelPath      string
+	OrigFilename string
+	Container    string
+	SizeBytes    int64
+	SHA256       string
+	DurationMs   int64
+	Width        int
+	Height       int
+	VideoCodec   string
+	VideoProfile string
+	BitDepth     int
+	HDRType      string
+	FPSNum       int
+	FPSDen       int
+	BitrateBps   int64
+	SpecLabel    string
+	AudioTracks  []NormalizedAudioInput
+	Chapters     []NormalizedChapterInput
+}
+
+// PromoteEmbeddedTextSubtitles converts already-extracted text subtitles (rel_path != '') to external
+// so they survive container normalization and re-preprocessing with IDs & offsets intact.
+func (s *Store) PromoteEmbeddedTextSubtitles(ctx context.Context, mediaID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx, `SELECT id, rel_path FROM media_subtitles WHERE media_file_id=? AND source='embedded' AND rel_path <> ''`, mediaID)
+	if err != nil {
+		return err
+	}
+	var toPromote []string
+	for rows.Next() {
+		var id, rel string
+		if rows.Scan(&id, &rel) == nil && rel != "" {
+			abs := filepath.Join(s.cfg.SubtitlesDir(), filepath.FromSlash(rel))
+			if info, statErr := os.Stat(abs); statErr == nil && info.Size() > 0 {
+				toPromote = append(toPromote, id)
+			}
+		}
+	}
+	rows.Close()
+	now := NowUTC()
+	for _, id := range toPromote {
+		_, _ = s.db.ExecContext(ctx, `UPDATE media_subtitles SET source='external', stream_index=NULL, updated_at=? WHERE id=?`, now, id)
+	}
+	return nil
+}
+
+// ApplyNormalizedMedia atomically updates media_files and stream metadata after canonical MP4 conversion,
+// cleans obsolete unextracted PGS/VOBSUB rows, and resets stale audio_track_id references.
+func (s *Store) ApplyNormalizedMedia(ctx context.Context, u NormalizedMediaUpdate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := NowUTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE media_files SET
+			rel_path=?, orig_filename=?, container=?, size_bytes=?, sha256=?,
+			duration_ms=?, width=?, height=?, video_codec=?, video_profile=?,
+			bit_depth=?, hdr_type=?, fps_num=?, fps_den=?, bitrate_bps=?, spec_label=?,
+			normalized=1, updated_at=?
+		WHERE id=?`,
+		u.RelPath, u.OrigFilename, u.Container, u.SizeBytes, u.SHA256,
+		u.DurationMs, u.Width, u.Height, u.VideoCodec, u.VideoProfile,
+		u.BitDepth, u.HDRType, u.FPSNum, u.FPSDen, u.BitrateBps, u.SpecLabel,
+		now, u.MediaID,
+	); err != nil {
+		return err
+	}
+
+	_, _ = tx.ExecContext(ctx, `DELETE FROM media_audio_tracks WHERE media_file_id=?`, u.MediaID)
+	for _, a := range u.AudioTracks {
+		defInt := 0
+		if a.IsDefault {
+			defInt = 1
+		}
+		_, _ = tx.ExecContext(ctx, `
+			INSERT INTO media_audio_tracks(id, media_file_id, stream_index, codec, language, title, display_label, channels, channel_layout, bitrate_bps, is_default)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			NewID("aud_", 6), u.MediaID, a.StreamIndex, a.Codec, a.Language, a.Title, a.Title, a.Channels, a.ChannelLayout, a.BitrateBps, defInt,
+		)
+	}
+
+	_, _ = tx.ExecContext(ctx, `DELETE FROM media_chapters WHERE media_file_id=?`, u.MediaID)
+	for _, ch := range u.Chapters {
+		_, _ = tx.ExecContext(ctx, `
+			INSERT INTO media_chapters(media_file_id, chapter_index, title, start_ms, end_ms, kind)
+			VALUES (?,?,?,?,?,?)`,
+			u.MediaID, ch.Index, ch.Title, ch.StartMs, ch.EndMs, ch.Kind,
+		)
+	}
+
+	// Promote any extracted text subs still marked embedded, and remove obsolete PGS/VOBSUB stream rows
+	_, _ = tx.ExecContext(ctx, `UPDATE media_subtitles SET source='external', stream_index=NULL, updated_at=? WHERE media_file_id=? AND source='embedded' AND rel_path <> ''`, now, u.MediaID)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM media_subtitles WHERE media_file_id=? AND source='embedded' AND rel_path = ''`, u.MediaID)
+
+	// Clear stale audio_track_id in playback_states since audio stream IDs were refreshed
+	if u.EpisodeID != "" {
+		_, _ = tx.ExecContext(ctx, `UPDATE playback_states SET audio_track_id='', updated_at=? WHERE episode_id=?`, now, u.EpisodeID)
+	} else {
+		_, _ = tx.ExecContext(ctx, `UPDATE playback_states SET audio_track_id='', updated_at=? WHERE work_id=? AND episode_id IS NULL`, now, u.WorkID)
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) MarkMediaNormalized(ctx context.Context, mediaID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := NowUTC()
+	_, err := s.db.ExecContext(ctx, `UPDATE media_files SET normalized=1, updated_at=? WHERE id=?`, now, mediaID)
+	return err
 }

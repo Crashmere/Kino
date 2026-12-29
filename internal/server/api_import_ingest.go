@@ -69,6 +69,7 @@ func (s *Server) registerIngestV1Routes(mux *http.ServeMux) {
 	// Background jobs polling
 	mux.HandleFunc("GET /ingest/v1/jobs", s.apiListJobs)
 	mux.HandleFunc("GET /ingest/v1/jobs/{id}", s.apiGetJob)
+	mux.HandleFunc("POST /ingest/v1/ops/normalize-library", s.apiNormalizeLibrary)
 
 	// Declarative idempotent metadata + asset import
 	mux.HandleFunc("GET /ingest/v1/works", s.apiListWorks)
@@ -572,7 +573,7 @@ func (s *Server) apiServeFallbackCJKFont(w http.ResponseWriter, r *http.Request)
 			if strings.Contains(low, "cjk") || strings.Contains(low, "sc") || strings.Contains(low, "hans") || strings.Contains(low, "sourcehan") || strings.Contains(low, "noto") {
 				abs := filepath.Join(s.cfg.FontsDir(), "global", e.Name())
 				setFontContentType(w, e.Name())
-				w.Header().Set("Cache-Control", "public, max-age=86400")
+				w.Header().Set("Cache-Control", "public, max-age=604800")
 				http.ServeFile(w, r, abs)
 				return
 			}
@@ -587,7 +588,7 @@ func (s *Server) apiServeFallbackCJKFont(w http.ResponseWriter, r *http.Request)
 	for _, c := range candidates {
 		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
 			setFontContentType(w, c)
-			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.Header().Set("Cache-Control", "public, max-age=604800")
 			http.ServeFile(w, r, c)
 			return
 		}

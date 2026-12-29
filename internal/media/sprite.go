@@ -11,7 +11,8 @@ import (
 )
 
 // GenerateSprites creates seekbar preview mosaic JPEG sheets and a standard WebVTT file.
-func GenerateSprites(ctx context.Context, mediaPath, outDir string, durationSec float64) (vttName string, err error) {
+// Automatically applies HDR->SDR tone mapping when hdrType != "sdr" and uses CUDA decode when available.
+func GenerateSprites(ctx context.Context, mediaPath, hdrType, outDir string, durationSec float64) (vttName string, err error) {
 	if durationSec <= 0 {
 		return "", fmt.Errorf("invalid media duration for sprites")
 	}
@@ -19,7 +20,6 @@ func GenerateSprites(ctx context.Context, mediaPath, outDir string, durationSec 
 		return "", err
 	}
 
-	// Keep thumbnail count responsive (~80 to 220 thumbnails regardless of runtime)
 	interval := 10
 	switch {
 	case durationSec <= 600:
@@ -39,37 +39,64 @@ func GenerateSprites(ctx context.Context, mediaPath, outDir string, durationSec 
 		rows   = 5
 	)
 
-	// Clean previous sprite sheets
 	if entries, err := os.ReadDir(outDir); err == nil {
 		for _, e := range entries {
 			_ = os.Remove(filepath.Join(outDir, e.Name()))
 		}
 	}
 
-	vf := fmt.Sprintf("fps=1/%d,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,tile=%dx%d",
-		interval, thumbW, thumbH, thumbW, thumbH, cols, rows)
+	isHDR := hdrType != "" && hdrType != "sdr"
+	scalePad := fmt.Sprintf("fps=1/%d,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black",
+		interval, thumbW, thumbH, thumbW, thumbH)
+	buildVF := func(withHDR, hdrFallback bool) string {
+		if withHDR {
+			return fmt.Sprintf("fps=1/%d,scale=%d:%d:force_original_aspect_ratio=decrease,%s,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,tile=%dx%d",
+				interval, thumbW, thumbH, HDRToneMapFilter(hdrType, hdrFallback), thumbW, thumbH, cols, rows)
+		}
+		return fmt.Sprintf("%s,tile=%dx%d", scalePad, cols, rows)
+	}
 
 	sheetPattern := filepath.Join(outDir, "sheet_%03d.jpg")
-	cmd := exec.CommandContext(ctx, "ffmpeg",
-		"-y", "-v", "error",
-		"-skip_frame", "nokey",
-		"-i", mediaPath,
-		"-vf", vf,
-		"-q:v", "6",
-		sheetPattern,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		// Retry without -skip_frame nokey for short/all-intra streams
-		cmd2 := exec.CommandContext(ctx, "ffmpeg",
-			"-y", "-v", "error",
-			"-i", mediaPath,
-			"-vf", vf,
-			"-q:v", "6",
-			sheetPattern,
-		)
-		if out2, err2 := cmd2.CombinedOutput(); err2 != nil {
-			return "", fmt.Errorf("sprite ffmpeg failed: %s / %s", strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
+	runSprite := func(skipNoKey, useCUDA, withHDR, hdrFallback bool) error {
+		args := []string{"-nostdin", "-y", "-v", "error", "-threads", "4"}
+		if skipNoKey {
+			args = append(args, "-skip_frame", "nokey")
 		}
+		if useCUDA {
+			args = append(args, "-hwaccel", "cuda")
+		}
+		args = append(args, "-i", mediaPath, "-map", "0:v:0", "-vf", buildVF(withHDR, hdrFallback), "-q:v", "6", sheetPattern)
+		out, err := exec.CommandContext(ctx, "ffmpeg", args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%s (%w)", strings.TrimSpace(string(out)), err)
+		}
+		return nil
+	}
+
+	var lastErr error
+	attempts := []struct{ skip, cuda, hdr, fb bool }{
+		{true, true, isHDR, false},
+		{true, false, isHDR, false},
+	}
+	if isHDR {
+		attempts = append(attempts,
+			struct{ skip, cuda, hdr, fb bool }{true, false, true, true},
+			struct{ skip, cuda, hdr, fb bool }{false, false, true, true},
+		)
+	}
+	attempts = append(attempts, struct{ skip, cuda, hdr, fb bool }{false, false, false, false})
+
+	ok := false
+	for _, a := range attempts {
+		if err := runSprite(a.skip, a.cuda, a.hdr, a.fb); err == nil {
+			ok = true
+			break
+		} else {
+			lastErr = err
+		}
+	}
+	if !ok {
+		return "", fmt.Errorf("sprite ffmpeg failed: %v", lastErr)
 	}
 
 	entries, err := os.ReadDir(outDir)
@@ -91,7 +118,7 @@ func GenerateSprites(ctx context.Context, mediaPath, outDir string, durationSec 
 	vtt.WriteString("WEBVTT\n\n")
 	frameIdx := 0
 	perSheet := cols * rows
-	for sIdx, sheet := range sheets {
+	for _, sheet := range sheets {
 		for cell := 0; cell < perSheet; cell++ {
 			start := float64(frameIdx * interval)
 			if start >= durationSec {
@@ -107,7 +134,6 @@ func GenerateSprites(ctx context.Context, mediaPath, outDir string, durationSec 
 				fmtVTTTime(start), fmtVTTTime(end), sheet, x, y, thumbW, thumbH)
 			frameIdx++
 		}
-		_ = sIdx
 	}
 	vttPath := filepath.Join(outDir, "thumbs.vtt")
 	if err := os.WriteFile(vttPath, []byte(vtt.String()), 0o644); err != nil {

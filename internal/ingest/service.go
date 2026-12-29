@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -1197,9 +1199,25 @@ func (s *Service) AttachArtworkBytes(ctx context.Context, workID, episodeID, kin
 		}
 	}
 
-	ext := strings.ToLower(filepath.Ext(filename))
-	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
+	mimeType := http.DetectContentType(raw)
+	ext := ""
+	needConvert := false
+	switch {
+	case mimeType == "image/jpeg":
 		ext = ".jpg"
+	case mimeType == "image/png":
+		ext = ".png"
+	case mimeType == "image/webp":
+		ext = ".webp"
+	case mimeType == "image/gif":
+		ext = ".gif"
+	case len(raw) >= 12 && string(raw[4:8]) == "ftyp" && (strings.Contains(string(raw[8:12]), "avif") || strings.Contains(string(raw[8:12]), "avis")):
+		ext = ".avif"
+	case mimeType == "image/bmp" || (len(raw) >= 12 && string(raw[4:8]) == "ftyp"):
+		ext = ".jpg"
+		needConvert = true
+	default:
+		return "", store.ErrBadRequest("INVALID_IMAGE", "仅支持 JPG / PNG / WebP / GIF / AVIF / HEIC 图片文件")
 	}
 	name := store.NewID("art_", 6) + ext
 	relPath := filepath.ToSlash(filepath.Join(workID, name))
@@ -1207,7 +1225,16 @@ func (s *Service) AttachArtworkBytes(ctx context.Context, workID, episodeID, kin
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(abs, raw, 0o644); err != nil {
+	if needConvert {
+		tmpIn := abs + ".src"
+		if err := os.WriteFile(tmpIn, raw, 0o644); err != nil {
+			return "", err
+		}
+		defer os.Remove(tmpIn)
+		if out, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-y", "-v", "error", "-i", tmpIn, "-frames:v", "1", "-q:v", "2", abs).CombinedOutput(); err != nil {
+			return "", store.ErrBadRequest("INVALID_IMAGE", "无法解析该图片格式: "+strings.TrimSpace(string(out)))
+		}
+	} else if err := os.WriteFile(abs, raw, 0o644); err != nil {
 		return "", err
 	}
 	if episodeID != "" {

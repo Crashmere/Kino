@@ -1498,26 +1498,26 @@ func (s *Store) loadSeasons(ctx context.Context, workID string) []SeasonDTO {
 func (s *Store) loadMediaInfo(ctx context.Context, workID, episodeID string) (*MediaInfoDTO, error) {
 	var mf MediaInfoDTO
 	var durationMs, bitrateBps int64
-	var width, height, bitDepth, fpsNum, fpsDen, hasSprite int
+	var width, height, bitDepth, fpsNum, fpsDen, hasSprite, normalized int
 	var videoProfile string
 	var row *sql.Row
 	if episodeID == "" {
 		row = s.db.QueryRowContext(ctx, `
 			SELECT id, orig_filename, container, size_bytes, sha256, duration_ms, width, height,
 			       video_codec, video_profile, bit_depth, hdr_type, fps_num, fps_den, bitrate_bps,
-			       spec_label, prep_status, prep_error, has_sprite
+			       spec_label, prep_status, prep_error, has_sprite, normalized
 			FROM media_files WHERE work_id=? AND episode_id IS NULL AND status='active' LIMIT 1`, workID)
 	} else {
 		row = s.db.QueryRowContext(ctx, `
 			SELECT id, orig_filename, container, size_bytes, sha256, duration_ms, width, height,
 			       video_codec, video_profile, bit_depth, hdr_type, fps_num, fps_den, bitrate_bps,
-			       spec_label, prep_status, prep_error, has_sprite
+			       spec_label, prep_status, prep_error, has_sprite, normalized
 			FROM media_files WHERE episode_id=? AND status='active' LIMIT 1`, episodeID)
 	}
 	err := row.Scan(
 		&mf.MediaID, &mf.OrigFilename, &mf.Container, &mf.SizeBytes, &mf.SHA256, &durationMs,
 		&width, &height, &mf.VideoCodec, &videoProfile, &bitDepth, &mf.HDRType, &fpsNum, &fpsDen,
-		&bitrateBps, &mf.Resolution, &mf.PrepStatus, &mf.PrepError, &hasSprite,
+		&bitrateBps, &mf.Resolution, &mf.PrepStatus, &mf.PrepError, &hasSprite, &normalized,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1530,11 +1530,12 @@ func (s *Store) loadMediaInfo(ctx context.Context, workID, episodeID string) (*M
 	mf.DurationSec = float64(durationMs) / 1000.0
 	mf.BitrateMbps = math.Round((float64(bitrateBps)/1_000_000.0)*10) / 10
 	mf.HasSprite = hasSprite == 1
+	mf.Normalized = normalized == 1
 	if fpsDen > 0 && fpsNum > 0 {
 		mf.FPS = math.Round((float64(fpsNum)/float64(fpsDen))*1000) / 1000
 	}
 	if mf.Resolution == "" {
-		mf.Resolution = BuildSpecLabel(height, mf.HDRType)
+		mf.Resolution = BuildSpecLabel(width, height, mf.HDRType)
 	}
 	if mf.VideoCodec != "" {
 		codec := strings.ToUpper(mf.VideoCodec)
@@ -1644,18 +1645,18 @@ func (s *Store) loadMediaInfo(ctx context.Context, workID, episodeID string) (*M
 	}
 
 	// Estimate default play tier
-	mf.PlayTier = EstimateDefaultTier(mf.Container, mf.VideoCodec, mf.HDRType, mf.AudioTracks)
+	mf.PlayTier = EstimateDefaultTier(mf.Container, mf.OrigFilename, mf.VideoCodec, mf.HDRType, bitDepth, mf.AudioTracks)
 	return &mf, nil
 }
 
-func BuildSpecLabel(height int, hdrType string) string {
+func BuildSpecLabel(width, height int, hdrType string) string {
 	res := "SD"
 	switch {
-	case height >= 2000:
+	case width >= 3000 || height >= 2000:
 		res = "4K"
-	case height >= 1000:
+	case width >= 1800 || height >= 1000:
 		res = "1080p"
-	case height >= 700:
+	case width >= 1200 || height >= 700:
 		res = "720p"
 	case height > 0:
 		res = fmt.Sprintf("%dp", height)
@@ -1672,20 +1673,33 @@ func BuildSpecLabel(height int, hdrType string) string {
 	}
 }
 
-func EstimateDefaultTier(container, codec, hdr string, audios []AudioTrackDTO) string {
+func IsBrowserNativeContainer(container, filename string) bool {
 	c := strings.ToLower(container)
+	if strings.Contains(c, "matroska") {
+		return strings.EqualFold(filepath.Ext(filename), ".webm")
+	}
+	return strings.Contains(c, "mp4") || strings.Contains(c, "mov") || strings.Contains(c, "webm")
+}
+
+func EstimateDefaultTier(container, origFilename, codec, hdr string, bitDepth int, audios []AudioTrackDTO) string {
 	vc := strings.ToLower(codec)
-	isNativeContainer := strings.Contains(c, "mp4") || strings.Contains(c, "mov") || strings.Contains(c, "webm")
-	isNativeVideo := strings.Contains(vc, "h264") || strings.Contains(vc, "avc") || strings.Contains(vc, "hevc") || strings.Contains(vc, "vp9") || strings.Contains(vc, "av1")
+	if hdr != "" && hdr != "sdr" {
+		return "L3"
+	}
+	isH264 := strings.Contains(vc, "h264") || strings.Contains(vc, "avc")
+	if isH264 && bitDepth > 8 {
+		return "L3"
+	}
+	isNativeVideo := isH264 || strings.Contains(vc, "hevc") || strings.Contains(vc, "vp9") || strings.Contains(vc, "av1")
 	if !isNativeVideo {
 		return "L3"
 	}
 	audioNative := true
 	if len(audios) > 0 {
 		ac := strings.ToLower(audios[0].Codec)
-		audioNative = ac == "aac" || ac == "opus" || ac == "mp3" || ac == "flac"
+		audioNative = ac == "aac" || ac == "mp3"
 	}
-	if isNativeContainer && audioNative && hdr == "sdr" {
+	if IsBrowserNativeContainer(container, origFilename) && audioNative && isH264 {
 		return "L1"
 	}
 	return "L2"

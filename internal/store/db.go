@@ -136,6 +136,49 @@ func (s *Store) migrate() error {
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+		current = 2
+	}
+	if current < 3 {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`ALTER TABLE media_files ADD COLUMN normalized INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			// Ignore if column already exists on retry
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				tx.Rollback()
+				return fmt.Errorf("apply schema v3 add normalized: %w", err)
+			}
+		}
+		// Backfill width-aware spec_label for cinemascope 4K/1080p releases
+		rows, qErr := tx.Query(`SELECT id, width, height, hdr_type FROM media_files`)
+		if qErr == nil {
+			type mfSpec struct {
+				id  string
+				w   int
+				h   int
+				hdr string
+			}
+			var items []mfSpec
+			for rows.Next() {
+				var it mfSpec
+				if rows.Scan(&it.id, &it.w, &it.h, &it.hdr) == nil {
+					items = append(items, it)
+				}
+			}
+			rows.Close()
+			for _, it := range items {
+				lbl := BuildSpecLabel(it.w, it.h, it.hdr)
+				_, _ = tx.Exec(`UPDATE media_files SET spec_label=? WHERE id=?`, lbl, it.id)
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES (3, ?)`, NowUTC()); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("apply schema v3 record: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

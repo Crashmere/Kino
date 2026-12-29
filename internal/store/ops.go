@@ -151,7 +151,7 @@ func (s *Store) ListJobsFiltered(ctx context.Context, kind, targetID string, lim
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
-	q += " ORDER BY created_at DESC LIMIT ?"
+	q += " ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, CASE WHEN status='queued' THEN created_at END ASC, updated_at DESC LIMIT ?"
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -527,15 +527,19 @@ func (s *Store) CreateExportWithJob(ctx context.Context, rec CreateExportRecord)
 	return s.GetJob(ctx, jobID)
 }
 
-func (s *Store) FindReusableExport(ctx context.Context, mediaFileID, audioTrackID string, maxHeight int, maxKbps int) (exportID, absPath, profileLabel string, ok bool) {
+func (s *Store) FindReusableExport(ctx context.Context, mediaFileID, audioTrackID string, isPrimaryAudio bool, maxHeight int, maxKbps int) (exportID, absPath, profileLabel string, ok bool) {
 	var rel string
+	primInt := 0
+	if isPrimaryAudio {
+		primInt = 1
+	}
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, rel_path, profile_label FROM export_artifacts
 		WHERE media_file_id=? AND public_reusable=1 AND status='ready' AND expires_at > ?
 		  AND target_height <= ? AND target_kbps <= ?
-		  AND (? = '' OR audio_track_id = ?)
+		  AND (? = '' OR audio_track_id = ? OR (? = 1 AND audio_track_id = ''))
 		ORDER BY target_height DESC, target_kbps DESC LIMIT 1`,
-		mediaFileID, NowUTC(), maxHeight, maxKbps+1200, audioTrackID, audioTrackID,
+		mediaFileID, NowUTC(), maxHeight, maxKbps+1200, audioTrackID, audioTrackID, primInt,
 	).Scan(&exportID, &rel, &profileLabel)
 	if err != nil {
 		return "", "", "", false
@@ -812,6 +816,12 @@ func (s *Store) GetSystemTelemetry(ctx context.Context, gateway string, liveUsed
 	}
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM trash_items`).Scan(&tel.TrashCount)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM fonts`).Scan(&tel.FontCount)
+	_ = s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(CASE WHEN m.normalized=1 THEN 1 ELSE 0 END), 0)
+		FROM media_files m
+		JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
+		LEFT JOIN episodes e ON e.id = m.episode_id
+		WHERE m.status='active' AND (m.episode_id IS NULL OR e.deleted_at IS NULL)`).Scan(&tel.TotalMediaCount, &tel.NormalizedMediaCount)
 
 	_ = s.db.QueryRowContext(ctx, `
 		SELECT COALESCE(finished_at,''), stage_text FROM background_jobs
@@ -845,4 +855,56 @@ func dirSizeBytes(root string) int64 {
 		return nil
 	})
 	return total
+}
+
+
+// EnqueueNormalizeAll queues preprocess (canonical MP4 normalization + PGS/VOBSUB OCR + sprites)
+// for every active unnormalized media file (ordered smallest-first so fast remuxes finish first).
+func (s *Store) EnqueueNormalizeAll(ctx context.Context) (enqueued int, alreadyNormalized int, skippedActive int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_ = s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM media_files m
+		JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
+		LEFT JOIN episodes e ON e.id = m.episode_id
+		WHERE m.status='active' AND m.normalized=1 AND (m.episode_id IS NULL OR e.deleted_at IS NULL)`).Scan(&alreadyNormalized)
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.id FROM media_files m
+		JOIN works w ON w.id = m.work_id AND w.deleted_at IS NULL
+		LEFT JOIN episodes e ON e.id = m.episode_id
+		WHERE m.status='active' AND m.normalized=0 AND (m.episode_id IS NULL OR e.deleted_at IS NULL)
+		ORDER BY m.size_bytes ASC`)
+	if err != nil {
+		return 0, alreadyNormalized, 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+
+	now := NowUTC()
+	for _, mid := range ids {
+		var cnt int
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM background_jobs WHERE kind='preprocess' AND target_id=? AND status IN ('queued','running')`, mid).Scan(&cnt)
+		if cnt > 0 {
+			skippedActive++
+			continue
+		}
+		jobID := NewID("job_", 6)
+		payload := fmt.Sprintf(`{"mediaFileId":%q}`, mid)
+		if _, insErr := s.db.ExecContext(ctx, `
+			INSERT INTO background_jobs(id, kind, target_type, target_id, status, progress_pct, stage_text, payload_json, created_at, updated_at)
+			VALUES (?,'preprocess','media',?,'queued',0,'排队等待规范化 MP4',?,?,?)`,
+			jobID, mid, payload, now, now,
+		); insErr == nil {
+			enqueued++
+		}
+	}
+	return enqueued, alreadyNormalized, skippedActive, nil
 }

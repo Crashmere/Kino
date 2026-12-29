@@ -2,6 +2,8 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -92,7 +94,10 @@ func (r *Runner) cleanupTempAndOrphanHLS() {
 	if entries, err := os.ReadDir(r.cfg.TmpDir()); err == nil {
 		for _, e := range entries {
 			name := e.Name()
-			if !strings.HasPrefix(name, "strip_") && !strings.HasPrefix(name, "fonts_") && !strings.HasPrefix(name, "stitch_") {
+			if !strings.HasPrefix(name, "strip_") &&
+				!strings.HasPrefix(name, "preview_") &&
+				!strings.HasPrefix(name, "fonts_") &&
+				!strings.HasPrefix(name, "stitch_") {
 				continue
 			}
 			fi, err := e.Info()
@@ -130,7 +135,6 @@ func (r *Runner) cleanupTempAndOrphanHLS() {
 
 func (r *Runner) maintenanceLoop() {
 	defer r.wg.Done()
-	// Run an initial sweep shortly after startup so orphans from prior crashes are reaped promptly
 	select {
 	case <-r.ctx.Done():
 		return
@@ -213,11 +217,15 @@ func (r *Runner) execute(job *store.BackgroundJobDTO) {
 		if p.MediaFileID == "" {
 			p.MediaFileID = job.TargetID
 		}
-		if err := r.runPreprocess(job.ID, p.MediaFileID); err != nil {
-			r.finishJobSafe(job.ID, "failed", "预处理部分失败（原片仍可播）", err.Error(), "")
+		summary, err := r.runPreprocess(job.ID, p.MediaFileID)
+		if err != nil {
+			r.finishJobSafe(job.ID, "failed", "预处理/规范化部分失败（原片仍可播）", err.Error(), "")
 			return
 		}
-		r.finishJobSafe(job.ID, "succeeded", "探测、字幕与雪碧图预处理完成", "", "{}")
+		if summary == "" {
+			summary = "规范化 MP4、字幕与雪碧图预处理完成"
+		}
+		r.finishJobSafe(job.ID, "succeeded", summary, "", "{}")
 
 	case "export_mp4":
 		var p media.ExportParams
@@ -243,10 +251,38 @@ func (r *Runner) execute(job *store.BackgroundJobDTO) {
 	}
 }
 
-func (r *Runner) runPreprocess(jobID, mediaID string) (retErr error) {
+func (r *Runner) existingSubtitleHashes(ctx context.Context, workID, episodeID string) map[string]bool {
+	hashes := map[string]bool{}
+	q := `SELECT rel_path FROM media_subtitles WHERE work_id=? AND rel_path <> ''`
+	args := []any{workID}
+	if episodeID == "" {
+		q += ` AND episode_id IS NULL`
+	} else {
+		q += ` AND episode_id=?`
+		args = append(args, episodeID)
+	}
+	rows, err := r.store.DB().QueryContext(ctx, q, args...)
+	if err != nil {
+		return hashes
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rel string
+		if rows.Scan(&rel) == nil && rel != "" {
+			abs := filepath.Join(r.cfg.SubtitlesDir(), filepath.FromSlash(rel))
+			if raw, rErr := os.ReadFile(abs); rErr == nil && len(raw) > 0 {
+				sum := sha256.Sum256(raw)
+				hashes[hex.EncodeToString(sum[:])] = true
+			}
+		}
+	}
+	return hashes
+}
+
+func (r *Runner) runPreprocess(jobID, mediaID string) (summary string, retErr error) {
 	rec, err := r.store.GetMediaRecord(r.ctx, mediaID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	_, _ = r.store.DB().ExecContext(r.ctx, `UPDATE media_files SET prep_status='running', prep_error='', updated_at=? WHERE id=?`, store.NowUTC(), mediaID)
 	defer func() {
@@ -257,17 +293,18 @@ func (r *Runner) runPreprocess(jobID, mediaID string) (retErr error) {
 		}
 	}()
 
-	r.store.UpdateJobProgress(r.ctx, jobID, 10, "正在执行 ffprobe 探测媒体流与章节")
+	r.store.UpdateJobProgress(r.ctx, jobID, 6, "正在执行 ffprobe 探测媒体流与章节")
 	probe, err := media.ProbeMedia(r.ctx, rec.AbsPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	specLabel := store.BuildSpecLabel(probe.Height, probe.HDRType)
+	origWasHDR := probe.HDRType != "" && probe.HDRType != "sdr"
+	specLabel := store.BuildSpecLabel(probe.Width, probe.Height, probe.HDRType)
 	now := store.NowUTC()
 	tx, err := r.store.DB().BeginTx(r.ctx, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	_, err = tx.ExecContext(r.ctx, `
 		UPDATE media_files SET
@@ -279,7 +316,7 @@ func (r *Runner) runPreprocess(jobID, mediaID string) (retErr error) {
 	)
 	if err != nil {
 		tx.Rollback()
-		return err
+		return "", err
 	}
 	durMin := int(math.Round(float64(probe.DurationMs) / 60000.0))
 	if durMin > 0 {
@@ -310,59 +347,123 @@ func (r *Runner) runPreprocess(jobID, mediaID string) (retErr error) {
 			mediaID, ch.Index, ch.Title, ch.StartMs, ch.EndMs, ch.Kind,
 		)
 	}
-	// Reset embedded subtitle rows for re-extraction (keep external subtitles untouched!)
-	_, _ = tx.ExecContext(r.ctx, `DELETE FROM media_subtitles WHERE media_file_id=? AND source='embedded'`, mediaID)
-	// Reset embedded font rows for this media file so retry does not create duplicate rows
-	_, _ = tx.ExecContext(r.ctx, `DELETE FROM fonts WHERE media_file_id=? AND scope='embedded'`, mediaID)
 	if err := tx.Commit(); err != nil {
-		return err
+		return "", err
 	}
+
+	// Promote previously extracted text subtitles to external so they survive normalization with IDs/offsets intact
+	_ = r.store.PromoteEmbeddedTextSubtitles(r.ctx, mediaID)
+	seenSubHashes := r.existingSubtitleHashes(r.ctx, rec.WorkID, rec.EpisodeID)
 
 	var nonFatalErrors []string
+	ocrCount := 0
 
-	// Extract embedded subtitles & normalize text subtitles to UTF-8
-	r.store.UpdateJobProgress(r.ctx, jobID, 35, "抽离内封字幕并归一化为无 BOM UTF-8")
-	for _, sub := range probe.Subtitles {
-		label := sub.Title
-		if label == "" {
-			label = fmt.Sprintf("%s (%s)", strings.ToUpper(sub.Language), sub.Format)
-		}
-		if sub.IsForced && !strings.Contains(strings.ToLower(label), "forced") && !strings.Contains(label, "强制") {
-			label += " · 强制"
-		}
-		relPath := ""
-		origEnc := "UTF-8"
-		if sub.IsText {
-			ext := "." + strings.ToLower(sub.Format)
-			relPath = filepath.ToSlash(filepath.Join(rec.WorkID, fmt.Sprintf("%s_s%d%s", mediaID, sub.StreamIndex, ext)))
-			absOut := filepath.Join(r.cfg.SubtitlesDir(), filepath.FromSlash(relPath))
-			enc, err := media.ExtractEmbeddedSubtitle(r.ctx, rec.AbsPath, sub.StreamIndex, sub.Format, absOut)
-			if err != nil {
-				nonFatalErrors = append(nonFatalErrors, fmt.Sprintf("字幕流#%d抽离失败: %v", sub.StreamIndex, err))
-				relPath = ""
-			} else {
-				origEnc = enc
+	// Step 1: Extract embedded text subtitles (deduped by SHA-256) & archive + OCR PGS/VOBSUB BEFORE normalizing container
+	if len(probe.Subtitles) > 0 {
+		r.store.UpdateJobProgress(r.ctx, jobID, 15, "抽离内封字幕并归一化为无 BOM UTF-8")
+		for _, sub := range probe.Subtitles {
+			label := sub.Title
+			if label == "" {
+				label = fmt.Sprintf("%s (%s)", strings.ToUpper(sub.Language), sub.Format)
+			}
+			if sub.IsForced && !strings.Contains(strings.ToLower(label), "forced") && !strings.Contains(label, "强制") {
+				label += " · 强制"
+			}
+			if sub.IsText {
+				ext := "." + strings.ToLower(sub.Format)
+				relPath := filepath.ToSlash(filepath.Join(rec.WorkID, fmt.Sprintf("%s_s%d%s", mediaID, sub.StreamIndex, ext)))
+				absOut := filepath.Join(r.cfg.SubtitlesDir(), filepath.FromSlash(relPath))
+				enc, err := media.ExtractEmbeddedSubtitle(r.ctx, rec.AbsPath, sub.StreamIndex, sub.Format, absOut)
+				if err != nil {
+					nonFatalErrors = append(nonFatalErrors, fmt.Sprintf("字幕流#%d抽离失败: %v", sub.StreamIndex, err))
+					continue
+				}
+				raw, _ := os.ReadFile(absOut)
+				sum := sha256.Sum256(raw)
+				sumHex := hex.EncodeToString(sum[:])
+				if seenSubHashes[sumHex] {
+					// Identical subtitle already stored; remove duplicate file if it differs from existing
+					continue
+				}
+				seenSubHashes[sumHex] = true
+				_, _ = r.store.InsertSubtitle(r.ctx, store.SubtitleRecord{
+					WorkID:       rec.WorkID,
+					EpisodeID:    rec.EpisodeID,
+					MediaFileID:  mediaID,
+					Source:       "external",
+					Format:       sub.Format,
+					Language:     sub.Language,
+					DisplayLabel: label,
+					RelPath:      relPath,
+					OrigEncoding: enc,
+					IsDefault:    sub.IsDefault,
+					IsForced:     sub.IsForced,
+				})
+				continue
+			}
+
+			// Graphic subtitle (PGS / VOBSUB): back up raw .sup/.mks and run local RapidOCR into UTF-8 .srt
+			if !media.ShouldOCRGraphicSub(sub, probe.Subtitles) {
+				continue
+			}
+			backupExt := ".sup"
+			if strings.EqualFold(sub.Format, "VOBSUB") {
+				backupExt = ".mks"
+			}
+			backupRel := filepath.ToSlash(filepath.Join(rec.WorkID, "backup", fmt.Sprintf("%s_s%d%s", mediaID, sub.StreamIndex, backupExt)))
+			backupAbs := filepath.Join(r.cfg.SubtitlesDir(), filepath.FromSlash(backupRel))
+			if info, statErr := os.Stat(backupAbs); statErr != nil || info.Size() == 0 {
+				r.store.UpdateJobProgress(r.ctx, jobID, 22, fmt.Sprintf("备份图形字幕流 #%d (%s)", sub.StreamIndex, sub.Format))
+				if err := media.ExtractGraphicSubtitleBackup(r.ctx, rec.AbsPath, sub.StreamIndex, sub.Format, backupAbs); err != nil {
+					nonFatalErrors = append(nonFatalErrors, fmt.Sprintf("图形字幕#%d备份失败: %v", sub.StreamIndex, err))
+					continue
+				}
+			}
+
+			ocrRel := filepath.ToSlash(filepath.Join(rec.WorkID, fmt.Sprintf("%s_ocr_s%d.srt", mediaID, sub.StreamIndex)))
+			ocrAbs := filepath.Join(r.cfg.SubtitlesDir(), filepath.FromSlash(ocrRel))
+			if info, statErr := os.Stat(ocrAbs); statErr != nil || info.Size() == 0 {
+				r.store.UpdateJobProgress(r.ctx, jobID, 26, fmt.Sprintf("本地 OCR 识别 %s 字幕 #%d (%s)", sub.Format, sub.StreamIndex, label))
+				res, ocrErr := media.RunSubtitleOCR(r.ctx, backupAbs, -1, sub.Format, ocrAbs)
+				if ocrErr != nil {
+					log.Printf("[kino/ocr] %s stream %d failed: %v", mediaID, sub.StreamIndex, ocrErr)
+					nonFatalErrors = append(nonFatalErrors, fmt.Sprintf("图形字幕#%d OCR 失败: %v", sub.StreamIndex, ocrErr))
+					continue
+				}
+				log.Printf("[kino/ocr] %s stream %d -> %d cues in %.1fs", mediaID, sub.StreamIndex, res.Cues, res.ElapsedSec)
+			}
+			raw, rErr := os.ReadFile(ocrAbs)
+			if rErr == nil && len(raw) > 10 {
+				sum := sha256.Sum256(raw)
+				sumHex := hex.EncodeToString(sum[:])
+				if !seenSubHashes[sumHex] {
+					seenSubHashes[sumHex] = true
+					ocrLabel := label
+					if !strings.Contains(ocrLabel, "OCR") {
+						ocrLabel += " · OCR"
+					}
+					_, _ = r.store.InsertSubtitle(r.ctx, store.SubtitleRecord{
+						WorkID:       rec.WorkID,
+						EpisodeID:    rec.EpisodeID,
+						MediaFileID:  mediaID,
+						Source:       "external",
+						Format:       "SRT",
+						Language:     sub.Language,
+						DisplayLabel: ocrLabel,
+						RelPath:      ocrRel,
+						OrigEncoding: "UTF-8",
+						IsDefault:    sub.IsDefault,
+						IsForced:     sub.IsForced,
+					})
+					ocrCount++
+				}
 			}
 		}
-		_, _ = r.store.InsertSubtitle(r.ctx, store.SubtitleRecord{
-			WorkID:       rec.WorkID,
-			EpisodeID:    rec.EpisodeID,
-			MediaFileID:  mediaID,
-			Source:       "embedded",
-			StreamIndex:  sub.StreamIndex,
-			Format:       sub.Format,
-			Language:     sub.Language,
-			DisplayLabel: label,
-			RelPath:      relPath,
-			OrigEncoding: origEnc,
-			IsDefault:    sub.IsDefault,
-			IsForced:     sub.IsForced,
-		})
 	}
 
-	// Extract embedded MKV font attachments
+	// Step 2: Extract embedded MKV font attachments (deduplicated by sha256)
 	if len(probe.Fonts) > 0 {
-		r.store.UpdateJobProgress(r.ctx, jobID, 55, "抽离内封字体附件")
+		r.store.UpdateJobProgress(r.ctx, jobID, 32, "抽离内封字体附件")
 		tmpFontDir := filepath.Join(r.cfg.TmpDir(), "fonts_"+mediaID)
 		extracted, _ := media.ExtractEmbeddedFonts(r.ctx, rec.AbsPath, tmpFontDir, probe.Fonts)
 		for _, fp := range extracted {
@@ -373,33 +474,157 @@ func (r *Runner) runPreprocess(jobID, mediaID string) (retErr error) {
 		_ = os.RemoveAll(tmpFontDir)
 	}
 
-	// Auto-extract a crisp SDR still for work backdrop or episode still if missing
+	// Step 3: Canonical MP4 Normalization (H.264 8-bit SDR <=60fps + AAC 2.0 + faststart)
+	normReplaced := false
+	normMode := "skip"
+	normRes, normErr := media.NormalizeMediaToCanonicalMP4(r.ctx, r.cfg, r.gpu, rec, probe, func(pct int, stage string) {
+		r.store.UpdateJobProgress(r.ctx, jobID, pct, stage)
+	})
+	if normErr != nil {
+		return "", fmt.Errorf("规范化 MP4 失败: %w", normErr)
+	}
+	normMode = normRes.Mode
+	if normRes.Mode == "skip" {
+		_ = r.store.MarkMediaNormalized(r.ctx, mediaID)
+	} else {
+		oldAbsPath := rec.AbsPath
+		stem := strings.TrimSuffix(rec.OrigFilename, filepath.Ext(rec.OrigFilename))
+		if stem == "" {
+			stem = mediaID
+		}
+		newOrigFilename := stem + ".mp4"
+		safeMP4 := media.SanitizeFilename(newOrigFilename)
+		subDir := filepath.Join("movies", rec.WorkID)
+		finalName := normRes.SHA256[:12] + "_" + safeMP4
+		if rec.EpisodeID != "" {
+			subDir = filepath.Join("series", rec.WorkID)
+			finalName = rec.EpisodeID + "_" + finalName
+		}
+		newRelPath := filepath.ToSlash(filepath.Join(subDir, finalName))
+		finalAbs := filepath.Join(r.cfg.MediaDir(), filepath.FromSlash(newRelPath))
+		if finalAbs == oldAbsPath {
+			finalName = store.NewID("n_", 3) + "_" + finalName
+			newRelPath = filepath.ToSlash(filepath.Join(subDir, finalName))
+			finalAbs = filepath.Join(r.cfg.MediaDir(), filepath.FromSlash(newRelPath))
+		} else if _, statErr := os.Stat(finalAbs); statErr == nil {
+			finalName = store.NewID("n_", 3) + "_" + finalName
+			newRelPath = filepath.ToSlash(filepath.Join(subDir, finalName))
+			finalAbs = filepath.Join(r.cfg.MediaDir(), filepath.FromSlash(newRelPath))
+		}
+		if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
+			_ = os.Remove(normRes.TempPath)
+			return "", err
+		}
+		if err := os.Rename(normRes.TempPath, finalAbs); err != nil {
+			_ = os.Remove(normRes.TempPath)
+			return "", fmt.Errorf("publish normalized MP4: %w", err)
+		}
+
+		fp := normRes.FinalProbe
+		newSpec := store.BuildSpecLabel(fp.Width, fp.Height, fp.HDRType)
+		auds := make([]store.NormalizedAudioInput, 0, len(fp.AudioTracks))
+		for _, a := range fp.AudioTracks {
+			auds = append(auds, store.NormalizedAudioInput{
+				StreamIndex:   a.StreamIndex,
+				Codec:         a.Codec,
+				Language:      a.Language,
+				Title:         a.Title,
+				Channels:      a.Channels,
+				ChannelLayout: a.ChannelLayout,
+				BitrateBps:    a.BitrateBps,
+				IsDefault:     a.IsDefault,
+			})
+		}
+		chaps := make([]store.NormalizedChapterInput, 0, len(fp.Chapters))
+		for _, ch := range fp.Chapters {
+			chaps = append(chaps, store.NormalizedChapterInput{
+				Index:   ch.Index,
+				Title:   ch.Title,
+				StartMs: ch.StartMs,
+				EndMs:   ch.EndMs,
+				Kind:    ch.Kind,
+			})
+		}
+
+		if err := r.store.ApplyNormalizedMedia(r.ctx, store.NormalizedMediaUpdate{
+			MediaID:      mediaID,
+			WorkID:       rec.WorkID,
+			EpisodeID:    rec.EpisodeID,
+			RelPath:      newRelPath,
+			OrigFilename: newOrigFilename,
+			Container:    fp.Container,
+			SizeBytes:    normRes.SizeBytes,
+			SHA256:       normRes.SHA256,
+			DurationMs:   fp.DurationMs,
+			Width:        fp.Width,
+			Height:       fp.Height,
+			VideoCodec:   fp.VideoCodec,
+			VideoProfile: fp.VideoProfile,
+			BitDepth:     fp.BitDepth,
+			HDRType:      fp.HDRType,
+			FPSNum:       fp.FPSNum,
+			FPSDen:       fp.FPSDen,
+			BitrateBps:   fp.BitrateBps,
+			SpecLabel:    newSpec,
+			AudioTracks:  auds,
+			Chapters:     chaps,
+		}); err != nil {
+			_ = os.Remove(finalAbs)
+			return "", fmt.Errorf("commit normalized media to DB: %w", err)
+		}
+
+		// Only delete old source file AFTER new canonical MP4 is verified and committed to SQLite
+		if oldAbsPath != "" && oldAbsPath != finalAbs {
+			_ = os.Remove(oldAbsPath)
+		}
+		rec.AbsPath = finalAbs
+		rec.RelPath = newRelPath
+		rec.OrigFilename = newOrigFilename
+		rec.HDRType = fp.HDRType
+		probe = fp
+		normReplaced = true
+	}
+
+	// Step 4: Auto-extract a crisp SDR still for work backdrop or episode still if missing
 	r.maybeGenerateDefaultStill(rec, probe)
 
-	// Generate seekbar preview sprites (wait politely if live transcode is active)
-	r.store.UpdateJobProgress(r.ctx, jobID, 70, "生成进度条悬停预览雪碧图")
-	if err := r.gpu.AcquireBackground(r.ctx); err != nil {
-		nonFatalErrors = append(nonFatalErrors, "雪碧图任务被取消或中断: "+err.Error())
-	} else {
-		spriteOutDir := filepath.Join(r.cfg.SpritesDir(), mediaID)
-		vttName, sErr := media.GenerateSprites(r.ctx, rec.AbsPath, spriteOutDir, float64(probe.DurationMs)/1000.0)
-		r.gpu.ReleaseBackground()
-		if sErr != nil {
-			nonFatalErrors = append(nonFatalErrors, "雪碧图生成失败: "+sErr.Error())
+	// Step 5: Generate seekbar preview sprites (always regenerate if previously HDR or missing)
+	needSprite := !rec.HasSprite || (normReplaced && origWasHDR)
+	if needSprite {
+		r.store.UpdateJobProgress(r.ctx, jobID, 90, "生成进度条悬停预览雪碧图")
+		if err := r.gpu.AcquireBackground(r.ctx); err != nil {
+			nonFatalErrors = append(nonFatalErrors, "雪碧图任务被取消或中断: "+err.Error())
 		} else {
-			finCtx, cancel := r.finishCtx()
-			_, _ = r.store.DB().ExecContext(finCtx, `UPDATE media_files SET has_sprite=1, sprite_vtt_path=?, updated_at=? WHERE id=?`, vttName, store.NowUTC(), mediaID)
-			cancel()
+			spriteOutDir := filepath.Join(r.cfg.SpritesDir(), mediaID)
+			vttName, sErr := media.GenerateSprites(r.ctx, rec.AbsPath, probe.HDRType, spriteOutDir, float64(probe.DurationMs)/1000.0)
+			r.gpu.ReleaseBackground()
+			if sErr != nil {
+				nonFatalErrors = append(nonFatalErrors, "雪碧图生成失败: "+sErr.Error())
+			} else {
+				finCtx, cancel := r.finishCtx()
+				_, _ = r.store.DB().ExecContext(finCtx, `UPDATE media_files SET has_sprite=1, sprite_vtt_path=?, updated_at=? WHERE id=?`, vttName, store.NowUTC(), mediaID)
+				cancel()
+			}
 		}
 	}
 
 	if len(nonFatalErrors) > 0 {
-		return fmt.Errorf("%s", strings.Join(nonFatalErrors, "; "))
+		return "", fmt.Errorf("%s", strings.Join(nonFatalErrors, "; "))
 	}
 	finCtx, cancel := r.finishCtx()
 	defer cancel()
 	_, _ = r.store.DB().ExecContext(finCtx, `UPDATE media_files SET prep_status='ready', prep_error='', updated_at=? WHERE id=?`, store.NowUTC(), mediaID)
-	return nil
+
+	modeText := "已是通用 MP4（免重编）"
+	if normMode == "remux" {
+		modeText = "已无损重封装为通用 MP4"
+	} else if normMode == "transcode" {
+		modeText = "已通过 RTX 3070 规范化为通用 MP4"
+	}
+	if ocrCount > 0 {
+		modeText += fmt.Sprintf(" · OCR 转换 %d 条图形字幕", ocrCount)
+	}
+	return modeText, nil
 }
 
 func (r *Runner) maybeGenerateDefaultStill(rec *store.MediaRecord, probe *media.ProbeResult) {

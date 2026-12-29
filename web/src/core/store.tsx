@@ -77,7 +77,7 @@ interface KinoStoreValue {
   addWatchLog: (entry: Record<string, unknown>) => Promise<void>;
   updateHighlightNote: (id: string, note: string, starred?: boolean, burnSubtitle?: boolean) => Promise<void>;
   // Exports, Tokens, Trash
-  submitExportTask: (workId: string, profile: string, subMode?: string, subtitleId?: string, episodeId?: string) => Promise<void>;
+  submitExportTask: (workId: string, profile: string, subMode?: string, subtitleId?: string, episodeId?: string, audioTrackId?: string) => Promise<void>;
   deleteExportTask: (exportId: string) => Promise<void>;
   revokeAllTokens: () => Promise<void>;
   restoreTrashItem: (trashId: string) => Promise<void>;
@@ -532,9 +532,9 @@ export function KinoStoreProvider({ children }: { children: ReactNode }) {
   );
 
   const submitExportTask = useCallback(
-    async (workId: string, profile: string, subMode = 'soft', subtitleId?: string, episodeId?: string) => {
+    async (workId: string, profile: string, subMode = 'soft', subtitleId?: string, episodeId?: string, audioTrackId?: string) => {
       try {
-        await kinoApi.createExport({ workId, episodeId, profile, subMode, subtitleId });
+        await kinoApi.createExport({ workId, episodeId, profile, subMode, subtitleId, audioTrackId });
         await refreshOps();
         notify('已提交 RTX 3070 后台轻量导出任务（不抢占实时播放）');
       } catch (e) {

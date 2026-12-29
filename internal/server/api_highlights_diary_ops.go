@@ -57,6 +57,7 @@ func (s *Server) registerHighlightsDiaryOpsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/jobs/{id}", s.apiGetJob)
 	mux.HandleFunc("POST /api/jobs/{id}/retry", s.apiRetryJob)
 	mux.HandleFunc("POST /api/audit/sha256", s.apiStartSHA256Audit)
+	mux.HandleFunc("POST /api/ops/normalize-library", s.apiNormalizeLibrary)
 	mux.HandleFunc("GET /api/audit/sha256", s.apiLatestSHA256Audit)
 	mux.HandleFunc("GET /api/trash", s.apiListTrash)
 	mux.HandleFunc("POST /api/trash/{id}/restore", s.apiRestoreTrash)
@@ -69,8 +70,12 @@ func (s *Server) registerHighlightsDiaryOpsRoutes(mux *http.ServeMux) {
 func (s *Server) registerExtV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /ext/v1/{token}/media", s.extServeMedia)
 	mux.HandleFunc("HEAD /ext/v1/{token}/media", s.extServeMedia)
+	mux.HandleFunc("GET /ext/v1/{token}/media/{filename}", s.extServeMedia)
+	mux.HandleFunc("HEAD /ext/v1/{token}/media/{filename}", s.extServeMedia)
 	mux.HandleFunc("GET /ext/v1/{token}/sub/{subId}", s.extServeSub)
 	mux.HandleFunc("HEAD /ext/v1/{token}/sub/{subId}", s.extServeSub)
+	mux.HandleFunc("GET /ext/v1/{token}/sub/{subId}/{filename}", s.extServeSub)
+	mux.HandleFunc("HEAD /ext/v1/{token}/sub/{subId}/{filename}", s.extServeSub)
 	mux.HandleFunc("GET /ext/v1/{token}/playlist.m3u", s.extServeM3U)
 }
 
@@ -565,11 +570,18 @@ func (s *Server) apiCreateExternalToken(w http.ResponseWriter, r *http.Request) 
 	}
 
 	base := requestBaseURL(r, s.cfg.Prefix)
-	mediaURL := fmt.Sprintf("%s/ext/v1/%s/media", base, rawToken)
+	safeMediaName := url.PathEscape(media.SanitizeFilename(rec.OrigFilename))
+	mediaURL := fmt.Sprintf("%s/ext/v1/%s/media/%s", base, rawToken, safeMediaName)
 	m3uURL := fmt.Sprintf("%s/ext/v1/%s/playlist.m3u", base, rawToken)
 	subURL := ""
 	if in.SubtitleID != "" {
-		subURL = fmt.Sprintf("%s/ext/v1/%s/sub/%s", base, rawToken, in.SubtitleID)
+		if subRec, sErr := s.store.GetSubtitleRecord(r.Context(), in.SubtitleID); sErr == nil && subRec.AbsPath != "" {
+			subExt := strings.ToLower(filepath.Ext(subRec.RelPath))
+			if subExt == "" {
+				subExt = "." + strings.ToLower(subRec.Format)
+			}
+			subURL = fmt.Sprintf("%s/ext/v1/%s/sub/%s/sub%s", base, rawToken, in.SubtitleID, subExt)
+		}
 	}
 
 	iinaURL := "iina://weblink?url=" + url.QueryEscape(mediaURL)
@@ -639,7 +651,7 @@ func (s *Server) extServeMedia(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	setVideoContentType(w, rec.OrigFilename)
+	setVideoContentType(w, rec.OrigFilename, rec.Container)
 	http.ServeContent(w, r, rec.OrigFilename, fi.ModTime(), f)
 }
 
@@ -659,7 +671,14 @@ func (s *Server) extServeSub(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden subtitle scope", http.StatusForbidden)
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	switch strings.ToUpper(sub.Format) {
+	case "VTT":
+		w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+	case "ASS", "SSA":
+		w.Header().Set("Content-Type", "text/x-ssa; charset=utf-8")
+	default:
+		w.Header().Set("Content-Type", "application/x-subrip; charset=utf-8")
+	}
 	http.ServeFile(w, r, sub.AbsPath)
 }
 
@@ -676,7 +695,7 @@ func (s *Server) extServeM3U(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base := requestBaseURL(r, s.cfg.Prefix)
-	mediaURL := fmt.Sprintf("%s/ext/v1/%s/media", base, tok)
+	mediaURL := fmt.Sprintf("%s/ext/v1/%s/media/%s", base, tok, url.PathEscape(media.SanitizeFilename(rec.OrigFilename)))
 	m3u := fmt.Sprintf("#EXTM3U\n#EXTINF:-1,%s\n%s\n", rec.OrigFilename, mediaURL)
 	w.Header().Set("Content-Type", "audio/x-mpegurl; charset=utf-8")
 	setAttachmentDisposition(w, media.SanitizeFilename(rec.OrigFilename)+".m3u")
@@ -839,7 +858,7 @@ func (s *Server) apiDeleteExport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiListJobs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit := 50
+	limit := 150
 	if lRaw := q.Get("limit"); lRaw != "" {
 		if parsed, err := strconv.Atoi(lRaw); err == nil && parsed > 0 {
 			limit = parsed
@@ -1050,4 +1069,18 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, s.store.GetAllSettings(r.Context()))
+}
+
+
+func (s *Server) apiNormalizeLibrary(w http.ResponseWriter, r *http.Request) {
+	enqueued, already, skipped, err := s.store.EnqueueNormalizeAll(r.Context())
+	if err != nil {
+		handleErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"enqueued":          enqueued,
+		"alreadyNormalized": already,
+		"skippedActive":     skipped,
+	})
 }

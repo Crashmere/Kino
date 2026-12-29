@@ -182,7 +182,8 @@ export const kinoApi = {
     audioTrackId?: string;
     subtitleId?: string;
     startSec?: number;
-    caps: { hevc: boolean; av1: boolean; hdr: boolean };
+    forceTranscode?: boolean;
+    caps: { hevc: boolean; hevc10?: boolean; hev1?: boolean; av1: boolean; hdr: boolean };
   }) => request<PlaybackPlan>('/api/playback/plan', { method: 'POST', body: JSON.stringify(body) }),
   heartbeatSession: (sid: string) =>
     request<{ ok: boolean }>(`/api/playback/sessions/${encodeURIComponent(sid)}/heartbeat`, { method: 'POST' }),
@@ -321,7 +322,14 @@ export const kinoApi = {
     request<ExternalTokenIssueResponse>('/api/external-tokens', { method: 'POST', body: JSON.stringify(body) }),
   revokeAllTokens: () => request<{ ok: boolean }>('/api/external-tokens', { method: 'DELETE' }),
   listExports: () => request<{ exports: ExportTask[] }>('/api/exports'),
-  createExport: (body: { workId: string; episodeId?: string; profile: string; subMode?: string; subtitleId?: string }) =>
+  createExport: (body: {
+    workId: string;
+    episodeId?: string;
+    profile: string;
+    audioTrackId?: string;
+    subMode?: string;
+    subtitleId?: string;
+  }) =>
     request<{ exportId: string; jobId: string; profile: string }>('/api/exports', { method: 'POST', body: JSON.stringify(body) }),
   deleteExport: (id: string) => request<{ ok: boolean }>(`/api/exports/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listJobs: (kind?: string) => request<{ jobs: BackgroundJob[] }>(kind ? `/api/jobs?kind=${kind}` : '/api/jobs'),
@@ -332,4 +340,8 @@ export const kinoApi = {
   restoreTrash: (id: string) => request<{ ok: boolean }>(`/api/trash/${encodeURIComponent(id)}/restore`, { method: 'POST' }),
   emptyTrash: () => request<{ deleted: number; freedGB: number }>('/api/trash', { method: 'DELETE' }),
   getTelemetry: () => request<SystemTelemetry>('/api/system/telemetry'),
+  normalizeLibrary: () =>
+    request<{ enqueued: number; alreadyNormalized: number; skippedActive: number }>('/api/ops/normalize-library', {
+      method: 'POST',
+    }),
 };

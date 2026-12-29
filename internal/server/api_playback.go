@@ -120,6 +120,7 @@ func (s *Server) apiServeHLS(w http.ResponseWriter, r *http.Request) {
 	case ".m4s":
 		w.Header().Set("Content-Type", "video/iso.segment")
 		w.Header().Set("Cache-Control", "public, max-age=60")
+		s.hls.NotifySegmentServed(sid, file)
 	}
 	http.ServeFile(w, r, abs)
 }
@@ -144,12 +145,22 @@ func (s *Server) apiDirectStream(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("download") == "1" {
 		setAttachmentDisposition(w, rec.OrigFilename)
 	}
-	setVideoContentType(w, rec.OrigFilename)
+	setVideoContentType(w, rec.OrigFilename, rec.Container)
 	http.ServeContent(w, r, rec.OrigFilename, fi.ModTime(), f)
 }
 
-func setVideoContentType(w http.ResponseWriter, filename string) {
-	switch strings.ToLower(filepath.Ext(filename)) {
+func setVideoContentType(w http.ResponseWriter, filename, container string) {
+	c := strings.ToLower(container)
+	ext := strings.ToLower(filepath.Ext(filename))
+	if strings.Contains(c, "matroska") {
+		if ext == ".webm" {
+			w.Header().Set("Content-Type", "video/webm")
+		} else {
+			w.Header().Set("Content-Type", "video/x-matroska")
+		}
+		return
+	}
+	switch ext {
 	case ".mp4", ".m4v":
 		w.Header().Set("Content-Type", "video/mp4")
 	case ".webm":
@@ -158,6 +169,16 @@ func setVideoContentType(w http.ResponseWriter, filename string) {
 		w.Header().Set("Content-Type", "video/x-matroska")
 	case ".mov":
 		w.Header().Set("Content-Type", "video/quicktime")
+	case ".ts", ".m2ts":
+		w.Header().Set("Content-Type", "video/mp2t")
+	case ".avi":
+		w.Header().Set("Content-Type", "video/x-msvideo")
+	case ".flv":
+		w.Header().Set("Content-Type", "video/x-flv")
+	case ".wmv":
+		w.Header().Set("Content-Type", "video/x-ms-wmv")
+	case ".mpg", ".mpeg":
+		w.Header().Set("Content-Type", "video/mpeg")
 	}
 }
 

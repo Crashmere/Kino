@@ -48,14 +48,16 @@ import { loadSpriteCues, type SpriteCue } from '../player/sprites';
 import type { Episode, FrameStripItem, PlaybackPlan, SubtitleLine, SubtitleTrack, Work } from '../types';
 
 function detectBrowserCaps() {
-  if (typeof document === 'undefined') return { hevc: false, av1: false, hdr: false };
+  if (typeof document === 'undefined') {
+    return { hevc: false, hevc10: false, hev1: false, av1: false, hdr: false };
+  }
   const v = document.createElement('video');
-  const hevc =
-    v.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') !== '' ||
-    v.canPlayType('video/mp4; codecs="hev1.1.6.L120.90"') !== '';
+  const hevc = v.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') !== '';
+  const hevc10 = v.canPlayType('video/mp4; codecs="hvc1.2.4.L120.90"') !== '';
+  const hev1 = v.canPlayType('video/mp4; codecs="hev1.1.6.L120.90"') !== '';
   const av1 = v.canPlayType('video/mp4; codecs="av01.0.08M.08"') !== '';
   const hdr = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(dynamic-range: high)')?.matches);
-  return { hevc, av1, hdr };
+  return { hevc, hevc10, hev1, av1, hdr };
 }
 
 const SHORTCUTS_LIST: { keys: string; desc: string }[] = [
@@ -92,8 +94,10 @@ export function PlayerView({
   const [planError, setPlanError] = useState<string | null>(null);
   const [planLoading, setPlanLoading] = useState(true);
   const [planNonce, setPlanNonce] = useState(0);
+  const [forceTranscode, setForceTranscode] = useState(false);
   const [sessionStopped, setSessionStopped] = useState(false);
   const sessionStoppedRef = useRef(false);
+  const pausedAtRef = useRef<number | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -401,6 +405,7 @@ export function PlayerView({
 
   useEffect(() => {
     completedThisSessionRef.current = false;
+    setForceTranscode(false);
   }, [workId, activeEpisodeId]);
 
   const activeSubObj = (plan?.subtitles ?? []).find((s) => s.id === subId);
@@ -413,6 +418,7 @@ export function PlayerView({
     setPlanError(null);
     sessionStoppedRef.current = false;
     setSessionStopped(false);
+    pausedAtRef.current = null;
     stopActiveSession();
 
     const initialStart = startSec ?? (work?.kind === 'series' ? currentEp?.progressSec ?? 0 : work?.activeProgressSec ?? 0);
@@ -428,6 +434,7 @@ export function PlayerView({
         audioTrackId: reqAudioId || undefined,
         subtitleId: reqSubForPlan,
         startSec: resumeFrom,
+        forceTranscode: forceTranscode || undefined,
         caps: detectBrowserCaps(),
       })
       .then((res) => {
@@ -460,7 +467,7 @@ export function PlayerView({
       cancelled = true;
       stopActiveSession();
     };
-  }, [workId, episodeId, reqQuality, reqAudioId, reqSubForPlan, planNonce]);
+  }, [workId, episodeId, reqQuality, reqAudioId, reqSubForPlan, planNonce, forceTranscode]);
 
   // Helper to attach HLS stream cleanly with error recovery
   const mountHlsUrl = useCallback((video: HTMLVideoElement, streamUrl: string) => {
@@ -553,16 +560,21 @@ export function PlayerView({
     };
   }, [plan, mountHlsUrl]);
 
-  // Session heartbeat every 15s
+  // Session heartbeat every 15s (auto-release HLS GPU session after >90s paused)
   useEffect(() => {
     if (!plan?.sessionId || sessionStopped) return;
     const sid = plan.sessionId;
+    const isHls = plan.streamType === 'hls';
     const id = window.setInterval(() => {
       if (!sessionIdRef.current || sessionStoppedRef.current) return;
+      if (isHls && videoRef.current?.paused && pausedAtRef.current !== null && Date.now() - pausedAtRef.current >= 90_000) {
+        haltSessionForPause();
+        return;
+      }
       void kinoApi.heartbeatSession(sid).catch(() => {});
     }, 15_000);
     return () => window.clearInterval(id);
-  }, [plan?.sessionId, sessionStopped]);
+  }, [plan?.sessionId, plan?.streamType, sessionStopped, haltSessionForPause]);
 
   // Load seekbar WebVTT sprites
   useEffect(() => {
@@ -1638,6 +1650,7 @@ export function PlayerView({
             data-fit={FITS[fitIdx].id}
             style={{ filter: `brightness(${1 - dimPct / 100})` }}
             onPlay={() => {
+              pausedAtRef.current = null;
               setPlaying(true);
               setBuffering(false);
               leaseRef.current?.claim(work?.title ?? 'Kino');
@@ -1645,7 +1658,17 @@ export function PlayerView({
             onPause={(e) => {
               setPlaying(false);
               if (!e.currentTarget.ended) {
+                pausedAtRef.current = Date.now();
                 void flushProgressRef.current();
+              }
+            }}
+            onError={() => {
+              if (plan?.streamType === 'direct' && !forceTranscode) {
+                setForceTranscode(true);
+                notify('浏览器无法直接解码当前原件，已自动切换 RTX 3070 实时转码');
+              } else if (plan?.streamType === 'direct') {
+                setBuffering(false);
+                setPlanError('视频流解码失败，请重试或切换清晰度');
               }
             }}
             onWaiting={() => setBuffering(true)}
